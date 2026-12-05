@@ -1,45 +1,51 @@
+import * as bytes from "std/bytes"
 import * as simd from "std/simd"
 import * as test from "std/test"
 
-@[inline]
-func colors (byte: U8): U8 =>
-  // Bits 2 through 4 distinguish the six ASCII color letters.
-  // A wildcard permits every color.
-  return if byte <= '?' then 255u8 else 1u8 << ((byte >> 2) & 7)
+const COLOR_LUT: bytes.AsciiLut = #run (bytes.ascii_lut #[
+  ('b', 1u8), ('g', 2u8), ('o', 4u8), ('r', 8u8), ('v', 16u8), ('y', 32u8), ('?', 0xffu8)
+] 0u8)
 
 func fits (barcode: #[U8]) -> (length: U32) -> (period: U32): Bool =>
-  // Each lane intersects the colors allowed in one repeating position.
-  // The padding is all wildcards, so the final load can extend past the barcode.
-  // A position with only one occurrence cannot rule out a period.
+  let zero = simd.u8_splat 0u8
   let columns = min period (length - period)
-  for group in 0..((columns + 15) >> 4):
-    let residue = group * 16
+  for residue in (0..columns).step 16:
     let mask = simd.load_u8x16 residue barcode
-    let at = residue + period
-    for ever:
-      if at >= length:
-        break
+    for at in ((residue + period)..length).step period:
       mask := simd.u64_and self (simd.load_u8x16 at barcode)
-      if simd.u8_bitmask (simd.u8_eq mask (simd.u8_splat 0)) != 0:
+      if simd.u64_any_true (simd.u8_eq mask zero):
         return false
-      at := self + period
   return true
 
 io solve (input: own #[U8]): U64 =>
-  // Removing line breaks frees space for padding in the same buffer.
-  let barcode = input
-  let length = 0u32
-  for i in 0..barcode.length:
-    let c = barcode[i]
-    if length < barcode.length:
-      barcode[length] := colors c
-    length := self + (if c >= '?' then 1 else 0)
-  let padding = (length + 15) - min (length + 15) barcode.length
-  for i in length..barcode.length:
-    barcode[i] := 255
-  for _ in 0..padding:
-    barcode := self.push 255
+  let barcode = bytes.compact_translate_view COLOR_LUT (&input[0..input.length])
+  let length = barcode.length
+  for _ in 0..16:
+    barcode := self.push 255u8
+
+  // Pick the densest 16-byte anchor window near the start for fast period rejection.
+  let best_off = 0u32
+  let best_known = 0u32
+  let scan_limit = min length 512
+  let all255 = simd.u8_splat 255u8
+  if scan_limit >= 16:
+    for off in (0..(scan_limit - 15)).step 16:
+      let cnt = (simd.u8_bitmask (simd.u8_ne (simd.load_u8x16 off barcode) all255)).count_ones
+      if cnt > best_known:
+        best_known := cnt
+        best_off := off
+  let anchor = simd.load_u8x16 best_off barcode
+  let zero = simd.u8_splat 0u8
+
   for period in 1..length:
+    let next1 = best_off + period
+    if next1 < length:
+      let m1 = simd.u64_and anchor (simd.load_u8x16 next1 barcode)
+      if simd.u64_any_true (simd.u8_eq m1 zero):
+        continue
+      let next2 = next1 + period
+      if next2 < length and simd.u64_any_true (simd.u8_eq (simd.u64_and m1 (simd.load_u8x16 next2 barcode)) zero):
+        continue
     if fits barcode length period:
       return period.to_u64
   return length.to_u64

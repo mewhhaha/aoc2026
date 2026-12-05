@@ -1,104 +1,77 @@
-import * as simd from "std/simd"
+import * as bytes from "std/bytes"
 import * as test from "std/test"
 
-// Known colors must agree within each residue class of the period.
+const COLOR_LUT: bytes.AsciiLut = #run (bytes.ascii_lut #[
+  ('b', 1u8), ('g', 2u8), ('o', 4u8), ('r', 8u8), ('v', 16u8), ('y', 32u8), ('?', 0xffu8)
+] 0u8)
+
+@[inline]
+func all_nonzero4 (x: U32): Bool =>
+  return ((x - 0x0101_0101u32) & x.bit_not & 0x8080_8080u32) == 0
+
+// m holds one-hot color masks in bytes 0..length-1 (0xFF for '?' and padding).
+@[inline]
+func packed_period (m: U64): U32 =>
+  let m4 = m & (m >> 32)
+  let m2 = m4 & (m4 >> 16)
+  if (m2 & (m2 >> 8) & 0xff) != 0:
+    return 1
+  if (m2 & 0xff) != 0 and (m2 & 0xff00) != 0:
+    return 2
+  let m6 = m & (m >> 48)
+  let m3 = m & (m >> 24) & (m6 | 0xff_0000u64)
+  if all_nonzero4 (m3.to_u32 | 0xff00_0000u32):
+    return 3
+  if all_nonzero4 m4.to_u32:
+    return 4
+  let m5 = m & (m >> 40)
+  if all_nonzero4 (m5.to_u32 | 0xff00_0000u32):
+    return 5
+  if (m6 & 0xff) != 0 and (m6 & 0xff00) != 0:
+    return 6
+  if (m & (m >> 56) & 0xff) != 0:
+    return 7
+  return 8
+
+@[cold]
 func minimum_period (line: &[U8]): U32 =>
   let length = line.length
   for period in 1..length:
     let valid = true
     for column in 0..period:
       let color = 0u8
-      let i = column
-      for ever:
-        if i >= length:
-          break
-        let next = line.at i
+      for i in (column..length).step period:
+        let next = line[i]
         if next != '?':
           if color != 0 and next != color:
             valid := false
             break
           color := next
-        i := self + period
       if not valid:
         break
     if valid:
       return period
   return length
 
-// Each known ASCII color has its high bit set after adding 64; '?' does not.
-const byte_bias: U64 = 0x4040_4040_4040_4040
-const byte_high: U64 = 0x8080_8080_8080_8080
-const byte_low: U64 = 0x7f7f_7f7f_7f7f_7f7f
-
-@[inline]
-func conflicts (word: U64) -> (known: U64) -> (distance: U32): Bool =>
-  let shift = (distance * 8).to_u64
-  // The bytewise XOR is below 128, so adding 127 sets the high bit exactly
-  // where the bytes differ, without carrying into another byte.
-  let different = (word ^ (word >> shift)) + byte_low
-  return different & known & (known >> shift) != 0
-
-@[inline]
-func packed_period (word: U64) -> (length: U32): U32 =>
-  if length == 0:
-    return 0
-  let known = (word + byte_bias) & byte_high
-  if known & (known - 1) == 0:
-    return 1
-  let offset = (@u64.trailing_zeros known & 56).to_u64
-  let color = (word >> offset) & 255
-  let different = (word ^ (color * 0x0101_0101_0101_0101)) + byte_low
-  if different & known == 0:
-    return 1
-  // Wildcards can hide mismatches between positions more than one period apart.
-  for period in 2..length:
-    let distance = period
-    for ever:
-      if distance >= length:
-        return period
-      if conflicts word known distance:
-        break
-      distance := self + period
-  return length
-
-func barcode_period (input: &[U8]) -> (start: U32) -> (end: U32) -> (terminated: Bool): U32 =>
-  let length = end - start - (if terminated and end > start and input.at(end - 1) == '\r' then 1 else 0)
-  if length > 8:
-    return minimum_period (&input[start..start + length])
-  if length == 0:
-    return 0
-  if length == 1:
-    return 1
-  let word = 0u64
-  if input.length - start >= 16:
-    let (a, _) = simd.load_u8x16 start input
-    word := a & (0xffff_ffff_ffff_ffffu64 >> ((8 - length) * 8).to_u64)
-  else:
-    for k in 0..length:
-      word := self | (input.at(start + k).to_u64 << (k * 8).to_u64)
-  return packed_period word length
-
 io solve (input: &[U8]): U64 =>
+  let table = COLOR_LUT.table
   let total = 0u64
-  let start = 0u32
-  let blocks = input.length >> 4
-  let newline = simd.u8_splat '\n'
-  for block in 0..blocks:
-    let base = block * 16
-    let bytes = simd.load_u8x16 base input
-    let ends = simd.u8_bitmask (simd.u8_eq bytes newline)
-    for ever:
-      if ends == 0:
-        break
-      let end = base + @u32.trailing_zeros ends
-      total := self + (barcode_period input start end true).to_u64
-      start := end + 1
-      ends := self & (self - 1)
-  for end in (blocks * 16)..input.length:
-    if input[end] == '\n':
-      total := self + (barcode_period input start end true).to_u64
-      start := end + 1
-  return total + (barcode_period input start input.length false).to_u64
+  for line in bytes.lines input:
+    let n = line.length
+    if n == 0:
+      continue
+    if n == 1:
+      total := self + 1
+      continue
+    if n <= 8:
+      let word = 0u64
+      for i in 0..n:
+        word := self | ((table.at line[i].to_u32).to_u64 << (i << 3).to_u64)
+      let pad = 0xffff_ffff_ffff_fffeu64 << ((n << 3) - 1).to_u64
+      total := self + (packed_period (word | pad)).to_u64
+    else:
+      total := self + (minimum_period line).to_u64
+  return total
 
 @[test.suite]
 test "puzzle example":

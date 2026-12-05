@@ -1,3 +1,106 @@
-io solve (input: Text): U64 =>
-  // TODO: Solve this part.
-  return 0
+import { (<$>) } from "std/functor"
+import * as test from "std/test"
+import * as string from "std/string"
+import { filter_map } from "std/array"
+import * as iter from "std/iter"
+import * as set from "std/set"
+
+type Button is data =
+  | $Number U32
+  | $Multiply U32
+  | $Divide U32
+  | $Replace (U32, U32)
+  | $Octal
+  | $Backspace
+
+@[inline]
+func try (candidate: Maybe a): a =>
+  let $Just value = candidate else:
+    return[parse_button] $Nothing
+  return value
+
+func parse_button (word: String): Maybe Button => do try:
+  if not (string.starts_with "[" word and string.ends_with "]" word):
+    return $Nothing
+  use w <- string.slice_bytes word 1 (word.length - 1)
+  return case w of
+    "oct" => $Just $Octal
+    "bksp" => $Just $Backspace
+    s"*{n}" => $Multiply <$> string.parse_u32 n
+    s"/{n}" => $Divide <$> string.parse_u32 n
+    s"{left}->{right}" => do try:
+      use from <- string.parse_u32 left
+      use to <- string.parse_u32 right
+      return $Just ($Replace (from, to))
+    _ => $Number <$> string.parse_u32 w
+
+func to_octal (n: U32): U32 =>
+  let remaining = n
+  let digits = 0u64
+  let place = 1u64
+  for ever:
+    if remaining == 0:
+      break
+    digits := self + (remaining % 8).to_u64 * place
+    remaining := self / 8
+    place := self * 10
+  if digits > 4294967295u64:
+    return @panic "Octal digits do not fit in U32"
+  return digits.to_u32
+
+func replace_digits (from, to) -> (n: U32): U32 =>
+  let remaining = n
+  let result = 0u32
+  let place = 1u32
+  for ever:
+    let digit = remaining % 10
+    result := self + (if digit == from then to else digit) * place
+    remaining := self / 10
+    if remaining == 0:
+      break
+    place := self * 10
+  return result
+
+func resolve sum -> (button: Button): U32 =>
+  let next_sum = case button of
+    $Number n => sum * 10 + n
+    $Multiply n => sum * n
+    $Divide n => sum / n
+    $Replace ab => replace_digits ab sum
+    $Octal => to_octal sum
+    $Backspace => sum / 10
+  if next_sum < 10000:
+    sum := next_sum
+  return sum
+
+type NumberSet = set.U32Set
+
+func find_unique_numbers (buttons: #[Button]) -> (visited: own NumberSet): NumberSet =>
+  let numbers = visited
+  let pending = set.u32_to_array numbers
+  let head = 0u32
+  for ever:
+    if head == pending.length:
+      break
+    let current = pending.at head
+    head := self + 1
+    for button in buttons:
+      let next = resolve current button
+      if not (set.u32_contains next numbers):
+        numbers := set.u32_insert next self
+        pending := self.push next
+  return numbers
+
+io solve (input: &[U8]): U32 =>
+  let $Just labels = string.from_bytes_view input else:
+    return @panic "Panic"
+
+  let buttons = filter_map identity #[parse_button w | w <- string.split_whitespace labels]
+
+  let numbers = find_unique_numbers buttons (set.u32_singleton 0u32)
+  return iter.from_iterable numbers |> iter.sum
+
+@[test.suite]
+test "puzzle example":
+  let input = b"[9] [*9] [/2] [1->9] [oct] [bksp]"
+  use test.eq "answer" 35332647 (solve &input[..])

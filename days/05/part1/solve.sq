@@ -1,3 +1,141 @@
-io solve (input: Text): U64 =>
-  // TODO: Solve this part.
-  return 0
+import { (<$>) } from "std/functor"
+import * as test from "std/test"
+import * as string from "std/string"
+import { filter_map } from "std/array"
+import { Eq } from "std/equality"
+import { Hash } from "std/hash"
+import * as iter from "std/iter"
+import * as map from "std/map"
+import * as set from "std/set"
+
+@[derive(Eq, Hash)]
+type Button is data =
+  | $Number U32
+  | $Multiply U32
+  | $Divide U32
+  | $Replace (U32, U32)
+  | $Octal
+  | $Backspace
+
+@[inline]
+func try (candidate: Maybe a): a =>
+  let $Just value = candidate else:
+    return[parse_button] $Nothing
+  return value
+
+func parse_button (word: String): Maybe Button => do try:
+  if not (string.starts_with "[" word and string.ends_with "]" word):
+    return $Nothing
+  use w <- string.slice_bytes word 1 (word.length - 1)
+  return case w of
+    "oct" => $Just $Octal
+    "bksp" => $Just $Backspace
+    s"*{n}" => $Multiply <$> string.parse_u32 n
+    s"/{n}" => $Divide <$> string.parse_u32 n
+    s"{left}->{right}" => do try:
+      use from <- string.parse_u32 left
+      use to <- string.parse_u32 right
+      return $Just ($Replace (from, to))
+    _ => $Number <$> string.parse_u32 w
+
+type Memo [a, b] is effect = {
+  set: a -> b -> Unit
+  get: a -> Maybe b
+}
+
+func to_octal (n: U32): U32 =>
+  let remaining = n
+  let digits = 0u64
+  let place = 1u64
+  for ever:
+    if remaining == 0:
+      break
+    digits := self + (remaining % 8).to_u64 * place
+    remaining := self / 8
+    place := self * 10
+  if digits > 4294967295u64:
+    return @panic "Octal digits do not fit in U32"
+  return digits.to_u32
+
+func to_digits (n: U32): ~[U32] =>
+  let remaining = n
+  let digits: ~[U32] = ~[]
+  for ever:
+    digits := self.push (remaining % 10)
+    remaining := self / 10
+    if remaining == 0:
+      break
+  return digits.reverse
+
+func from_digits ns => do:
+  let sum = 0
+  for n in ns:
+    sum := self * 10 + n
+
+  return sum
+
+func replace (a, b) -> c => do:
+  if a == c:
+    return b
+  return c
+
+func resolve_sequence (buttons: #[Button]): U32 =>
+  let sum = 0
+  for button in buttons:
+    sum := case button of
+      $Number n => sum * 10 + n
+      $Multiply n => sum * n
+      $Divide n => sum / n
+      $Replace ab => replace ab <$> (to_digits sum) |> from_digits
+      $Octal => to_octal sum
+      $Backspace => sum / 10
+
+  return sum
+
+type NumberSet = set.U32Set
+
+@[derive(Eq, Hash)]
+type PathKey is data = $PathKey { depth: U32, buttons: #[Button] }
+
+func path_hash (key: PathKey): U32 => (Hash.hash key).to_u32
+
+func with_path_memo action =>
+  let cache: map.Map [PathKey, * NumberSet] = map.empty ()
+  handler memo: Memo [PathKey, * NumberSet] =>
+    get key => map.get_by path_hash Eq.eq key cache
+    set key -> value => cache := map.insert_by path_hash Eq.eq key value self
+  return @handle memo action
+
+func find_unique_numbers (depth: U32) -> (buttons: #[Button]) -> (sequence: #[Button]): NumberSet =>
+  if depth == 0:
+    return set.u32_singleton (resolve_sequence sequence)
+
+  let key = $PathKey { depth, buttons: sequence.copy }
+  use cached <- Memo.get (@copy key)
+  if let $Just numbers = cached:
+    return @copy numbers
+
+  let results: NumberSet = set.u32_empty ()
+  let next = Array.extend (Array.with_capacity (sequence.length + 1)) sequence
+  for button in buttons:
+    next := self.push button
+    use numbers <- find_unique_numbers (depth - 1) buttons next
+    next := self.truncate sequence.length
+    results := set.u32_extend self numbers
+
+  use Memo.set key (freeze (@copy results))
+  return results
+
+io solve (input: &[U8]): U32 =>
+  let $Just labels = string.from_bytes_view input else:
+    return @panic "Panic"
+
+  let buttons = filter_map identity #[parse_button w | w <- string.split_whitespace labels]
+
+  let numbers = with_path_memo (func () => find_unique_numbers 3 buttons #[])
+  return iter.from_iterable numbers |> iter.sum
+
+@[test.suite]
+test "puzzle example":
+  let input = b"[9] [*9] [/2] [1->9] [oct] [bksp]"
+  use test.eq "answer" 4268 (solve &input[..])

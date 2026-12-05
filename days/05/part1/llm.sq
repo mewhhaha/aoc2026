@@ -1,0 +1,46 @@
+import { parse_buttons, press } from "../llm_buttons"
+import * as array from "std/array"
+import * as map from "std/map"
+import * as test from "std/test"
+
+// Single-digit buttons stay below this limit in three presses.
+const dense_limit: U32 = 1000
+
+io solve (input: &[U8]): U64 =>
+  let buttons = parse_buttons input
+  let seen = array.fill dense_limit false
+  seen[0] := true
+  // The parser also accepts wider operands.
+  let larger = map.u64_with_capacity 0
+  let numbers = #[0u64]
+  let start = 0u32
+  let total = 0u64
+  for _ in 0..3:
+    let end = numbers.length
+    for i in start..end:
+      let value = numbers.at i
+      for button in buttons:
+        let next = press button value
+        let index = next.to_u32
+        if next < dense_limit.to_u64 and index < seen.length:
+          if seen[index]:
+            continue
+          seen[index] := true
+        else:
+          if let $Just _ = map.u64_get next larger:
+            continue
+          larger := map.u64_insert next 0 self
+        numbers := self.push next
+        total := self + next
+    start := end
+  return total
+
+@[test.suite]
+test "puzzle example":
+  let input = b"[9] [*9] [/2] [1->9] [oct] [bksp]"
+  use test.eq "answer" 4268u64 (solve &input[..])
+
+@[test.suite]
+test "three presses with a wider operand":
+  let input = b"[1000] [*1]"
+  use test.eq "answer" 123000u64 (solve &input[..])

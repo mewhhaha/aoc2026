@@ -1,0 +1,112 @@
+import * as bytes from "std/bytes"
+
+pub type Button is data =
+  | $Digit U64
+  | $Multiply U64
+  | $Divide U64
+  | $Replace (U64, U64)
+  | $Octal
+  | $Backspace
+
+func parse_number (text: &[U8]): U64 =>
+  if text.length == 0:
+    return @panic "Invalid number on a button"
+  let value = 0u64
+  let max_div10 = 1844674407370955161u64
+  for byte in text:
+    let digit = byte.to_u64 - 48
+    if digit > 9 or value > max_div10 or (value == max_div10 and digit > 5):
+      return @panic "Invalid number on a button"
+    value := self * 10 + digit
+  return value
+
+func parse_button (label: &[U8]): Button =>
+  if label.length < 3:
+    return @panic "Invalid button label"
+  let end = label.length - 1
+  if label.at 0 != '[' or label.at end != ']':
+    return @panic "Invalid button label"
+  return case label.at 1 of
+    '*' => $Multiply (parse_number &label[2..end])
+    '/' => $Divide (parse_number &label[2..end])
+    'o' =>
+      if end == 4 and label.at 2 == 'c' and label.at 3 == 't':
+        return $Octal
+      return @panic "Invalid button label"
+    'b' =>
+      if end == 5 and label.at 2 == 'k' and label.at 3 == 's' and label.at 4 == 'p':
+        return $Backspace
+      return @panic "Invalid button label"
+    _ =>
+      if let $Just arrow = bytes.index_of_byte_view '-' 1 end label:
+        if arrow > 1 and arrow < label.length:
+          let target = arrow + 2
+          if target < end and label.at (arrow + 1) == '>':
+            return $Replace (parse_number &label[1..arrow], parse_number &label[target..end])
+        return @panic "Invalid button label"
+      return $Digit (parse_number &label[1..end])
+
+func to_octal (n: U64): U64 =>
+  // All four-digit displays fit in five octal digits.
+  if n < 32768:
+    return (n & 7) + ((n >> 3) & 7) * 10 + ((n >> 6) & 7) * 100 + ((n >> 9) & 7) * 1000 + (n >> 12) * 10000
+  let remaining = n
+  let digits = 0u64
+  let place = 1u64
+  for ever:
+    if remaining == 0:
+      break
+    digits := self + (remaining % 8) * place
+    remaining := self / 8
+    place := self * 10
+  return digits
+
+func replace_digits (from, to) -> (n: U64): U64 =>
+  if n < 10000:
+    let tens = n / 10
+    let hundreds = n / 100
+    let thousands = n / 1000
+    // Higher places only participate when the display has that digit.
+    let ones_place = if n % 10 == from then 1u64 else 0u64
+    let tens_place = if tens != 0 and tens % 10 == from then 10u64 else 0u64
+    let hundreds_place = if hundreds != 0 and hundreds % 10 == from then 100u64 else 0u64
+    let thousands_place = if thousands != 0 and thousands == from then 1000u64 else 0u64
+    return n + (to - from) * (ones_place + tens_place + hundreds_place + thousands_place)
+  let remaining = n
+  let result = 0u64
+  let place = 1u64
+  for ever:
+    let digit = remaining % 10
+    result := self + (if digit == from then to else digit) * place
+    remaining := self / 10
+    if remaining == 0:
+      break
+    place := self * 10
+  return result
+
+@[inline]
+pub func press (button: Button) -> (value: U64): U64 =>
+  return with_press button value (func value -> apply => apply value)
+
+@[inline]
+pub func with_press (button: Button) -> (state: own a) -> (visit: own a -> (U64 -> U64) -> a): a =>
+  return case button of
+    $Digit n => visit state (func value => value * 10 + n)
+    $Multiply n => visit state (func value => value * n)
+    $Divide n => visit state (func value => value / n)
+    $Replace ab => visit state (replace_digits ab)
+    $Octal => visit state to_octal
+    $Backspace => visit state (func value => value / 10)
+
+pub func parse_buttons (input: &[U8]): #[Button] =>
+  let buttons: #[Button] = Array.with_capacity 8
+  let start = 0u32
+  for i in 0..(input.length + 1):
+    if i < input.length:
+      let byte = input.at i
+      if byte != ' ' and byte != '\t' and byte != '\n' and byte != '\r':
+        continue
+    if start < i and i <= input.length:
+      buttons := self.push (parse_button &input[start..i])
+    start := i + 1
+  return buttons

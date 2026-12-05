@@ -1,29 +1,54 @@
+import * as bytes from "std/bytes"
 import * as test from "std/test"
-import { is_whitespace } from "std/bytes"
 
-// Bit positions are ASCII offsets from b.
-const waypoint_mask: U32 = 0x0091_2021
+func color_pos (c: U8): U32 => case c of
+  'o' => 1
+  'y' => 2
+  'g' => 3
+  'b' => 4
+  'v' => 5
+  'r' => 6
+  _ => @panic "expected a waypoint color"
+
+@[cold]
+func solve_with_whitespace (s: &[U8]): U64 =>
+  let count = 0u32
+  let nearest = 6u32
+  for i in 0..s.length:
+    let c = s[i]
+    if bytes.is_whitespace c:
+      continue
+    nearest := min self (color_pos c)
+    count := self + 1
+  return 6 * count.to_u64 + nearest.to_u64 - 6
+
+func trim_ascii (input: &[U8]): &[U8] =>
+  let start = 0u32
+  let end = input.length
+  for ever:
+    if start >= end or not (bytes.is_whitespace (input.at start)):
+      break
+    start := self + 1
+  for ever:
+    if end <= start or not (bytes.is_whitespace (input.at (end - 1))):
+      break
+    end := self - 1
+  return input.slice_clamped start end
 
 io solve (input: &[U8]): U64 =>
-  let visited = 0u32
-  let count = 0u32
-  for c in input:
-    let index = c.to_u32 - 'b'
-    let bit = 1u32 << index
-    if index >= 24 or bit & waypoint_mask == 0:
-      if is_whitespace c:
-        continue
-      @panic "expected a waypoint color"
-    visited := self | bit
-    count := self + 1
-  let nearest = case true of
-    _ if visited & (1u32 << ('o' - 'b')) != 0 => 1u64
-    _ if visited & (1u32 << ('y' - 'b')) != 0 => 2u64
-    _ if visited & (1u32 << ('g' - 'b')) != 0 => 3u64
-    _ if visited & (1u32 << ('b' - 'b')) != 0 => 4u64
-    _ if visited & (1u32 << ('v' - 'b')) != 0 => 5u64
-    _ => 6u64
-  return 6 * count.to_u64 + nearest - 6
+  let s = trim_ascii input
+  if s.length == 0:
+    return 0
+  let lo = 255u8
+  for i in 0..s.length:
+    if s[i] < lo:
+      lo := s[i]
+  if lo <= 32u8:
+    return solve_with_whitespace s
+  let nearest = 6u32
+  for i in 0..s.length:
+    nearest := min self (color_pos s[i])
+  return 6 * s.length.to_u64 + nearest.to_u64 - 6
 
 @[test.suite]
 test "group red, blue and yellow":

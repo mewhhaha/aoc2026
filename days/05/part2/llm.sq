@@ -1,0 +1,46 @@
+import { parse_buttons, with_press } from "../llm_buttons"
+import * as array from "std/array"
+import * as test from "std/test"
+
+const display_limit: U32 = 10000
+type Search is data = $Search { seen: #[Bool], pending: #[U16], tail: U32, total: U32 }
+
+@[inline]
+func expand (bounds: (U32, U32)) -> (search: own Search) -> (press: U64 -> U64): Search =>
+  let (start, end) = bounds
+  let $Search { seen, pending, tail, total } = search
+  for i in start..end:
+    let result = press (pending.at i).to_u64
+    let next = result.to_u32
+    if result < display_limit.to_u64 and next < seen.length and not seen[next]:
+      seen[next] := true
+      // Each display can enter the queue once, so it fits in this buffer.
+      if tail >= pending.length:
+        return @panic "Display queue is full"
+      pending[tail] := next.to_u16
+      tail := self + 1
+      total := self + next
+  return $Search { seen, pending, tail, total }
+
+io solve (input: &[U8]): U64 =>
+  let buttons = parse_buttons input
+  let seen = array.fill display_limit false
+  let pending = array.fill display_limit 0u16
+  seen[0] := true
+  let search = $Search { seen, pending, tail: 1, total: 0 }
+  let start = 0u32
+  for ever:
+    let end = search.tail
+    if start == end:
+      break
+    let range = (start, end)
+    // Choose the operation once for this group of newly reached displays.
+    for button in buttons:
+      search := with_press button self (expand range)
+    start := end
+  return search.total.to_u64
+
+@[test.suite]
+test "puzzle example":
+  let input = b"[9] [*9] [/2] [1->9] [oct] [bksp]"
+  use test.eq "answer" 35332647u64 (solve &input[..])

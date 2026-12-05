@@ -14,8 +14,7 @@ func least_number_of_instructions (bar_code: &[U8]) => do:
     let success = do:
       for i in 0..count:
         let start = i * stride
-        let end = min (start + stride) bar_code.length
-        let window = &bar_code[start..end]
+        let window = bar_code.slice_clamped start (start + stride)
         let zipped = array.zip compare window
         if not (array.all same $ zipped):
           return false
@@ -45,4 +44,4 @@ io solve (input: &[U8]): U32 =>
 @[test.suite]
 test "puzzle example":
   let input = b"rgbrgbrgbr\n?rv\no??v???y\n??bg?v??\n??b?????\n???"
-  use test.eq "answer" 16 (solve (&input[0..input.length]))
+  use test.eq "answer" 16 (solve &input[..])

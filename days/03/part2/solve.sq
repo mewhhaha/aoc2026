@@ -47,7 +47,7 @@ func count_squares (input: String): U64 =>
   return squares
 
 io solve (input: own #[U8]): U64 =>
-  let $Some grid = string.from_bytes_own input else:
+  let $Just grid = string.from_bytes_own input else:
     @panic "expected UTF-8 grid input"
   return count_squares grid
 
