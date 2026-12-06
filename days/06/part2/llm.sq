@@ -1,0 +1,225 @@
+import * as simd from "std/simd"
+import * as test from "std/test"
+import { add_neighbor_dedup, add_neighbor_new, xor_neighbors, is_corner, is_border, swar_parse_1to4, format_coords, solve_part2_general } from "../llm_grid"
+
+@[inline]
+func chunk_masks (chunk: simd.U8x16): (simd.U8x16, U32, U32) =>
+  let sep_mask = simd.u8_bitmask (simd.u8_lt chunk (simd.u8_splat 48u8))
+  let dash_mask = simd.u8_bitmask (simd.u8_eq chunk (simd.u8_splat 45u8))
+  let digits = simd.u8_sub chunk (simd.u8_splat 48u8)
+  return (digits, sep_mask, dash_mask)
+
+// Packed-U64 SWAR-dedup adjacency table + SIMD/SWAR parser + O(N^2) single-XOR grid reconstruction (zero BFS!).
+// Domain-typed #[256; 0..4096] row buffers let adj[cur[x]] index directly with zero masks or bounds checks.
+@[inline]
+func locate_bytes (input: &[U8]) -> (ax1: I64) -> (ay1: I64) -> (ax2: I64) -> (ay2: I64) -> (ax3: I64) -> (ay3: I64) -> (target: U64) -> (with_nl: Bool): #[U8] =>
+  let adj: #[4096; U64] = Array.create 4096 0u64
+  let prev: #[256; 0..4096] = Array.create 256 0
+  let cur: #[256; 0..4096] = Array.create 256 0
+  let nxt: #[256; 0..4096] = Array.create 256 0
+
+  if target >= 4096u64:
+    return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+
+  let n = input.length
+  let pos = 0u32
+  let from: 0..4096 = 0
+  let max_id: 0..4096 = 0
+
+  if n >= 16:
+    let lim = n - 16
+    while pos <= lim:
+      let (digits, sep_mask, dash_mask) = chunk_masks (simd.load_u8x16 pos input)
+      if sep_mask == 0:
+        return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+      let cur_off = 0u32
+      let rem = sep_mask
+      while rem != 0:
+        let sep_pos = rem.trailing_zeros
+        rem := self & (self - 1)
+        let len = sep_pos - cur_off
+        if len >= 1 and len <= 4:
+          let v = swar_parse_1to4 (simd.u8x16_slice_u32 cur_off digits) len
+          if v >= 4096:
+            return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+          if v > max_id: max_id := v
+          if (dash_mask & (1 << sep_pos)) != 0:
+            from := v
+          else:
+            let pf = adj[from]
+            let npf = add_neighbor_dedup pf v
+            if npf != pf:
+              adj[from] := npf
+              adj[v] := add_neighbor_new adj[v] from
+        else len > 4:
+          return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+        cur_off := sep_pos + 1
+      pos := self + cur_off
+
+  while pos < n:
+    while pos < n and input[pos] < 48u8:
+      pos := self + 1
+    if pos >= n: break
+    let v = 0u64
+    let sep = 10u8
+    while pos < n:
+      let c = input[pos]
+      pos := self + 1
+      if c < 48u8:
+        sep := c
+        break
+      v := self * 10u64 + (c - 48u8).to_u64
+    if v >= 4096u64:
+      return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+    let vu = v.to_u32
+    if vu >= 4096:
+      return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+    if vu > max_id: max_id := vu
+    if sep == 45u8:
+      from := vu
+      continue
+    let pf = adj[from]
+    let npf = add_neighbor_dedup pf vu
+    if npf != pf:
+      adj[from] := npf
+      adj[vu] := add_neighbor_new adj[vu] from
+
+  let c0: 0..4096 = 0
+  for u in 0..(max_id + 1):
+    if u < 4096 and is_corner adj[u]:
+      c0 := u
+      break
+
+  cur[0] := c0
+  let u1 = (adj[c0] & 0xfffu64).to_u32
+  if u1 >= 4096:
+    return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+  cur[1] := u1
+  let w = 1u32
+  let pnode: 0..4096 = c0
+  let cnode: 0..4096 = u1
+  while not (is_corner adj[cnode]):
+    let cp = adj[cnode]
+    if w >= 254:
+      return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+    let n0 = (cp & 0xfffu64).to_u32
+    let n1 = ((cp >> 16u64) & 0xfffu64).to_u32
+    let n2 = ((cp >> 32u64) & 0xfffu64).to_u32
+    let next_n = if n0 != pnode and is_border adj[n0] then n0 else (if n1 != pnode and is_border adj[n1] then n1 else n2)
+    if next_n >= 4096:
+      return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+    w := self + 1
+    cur[w] := next_n
+    pnode := cnode
+    cnode := next_n
+
+  if w == 0:
+    return solve_part2_general input ax1 ay1 ax2 ay2 ax3 ay3 target with_nl
+  let mask = 0u32
+  let px1 = 0i64
+  let py1 = 0i64
+  let px2 = 0i64
+  let py2 = 0i64
+  let px3 = 0i64
+  let py3 = 0i64
+  let pxg = 0i64
+  let pyg = 0i64
+  let tgt = target.to_u32
+
+  for x in 0..(w + 1):
+    let u = cur[x]
+    if u == 1:
+      px1 := x.to_i64
+      py1 := 0i64
+      mask := self | 1
+    if u == 2:
+      px2 := x.to_i64
+      py2 := 0i64
+      mask := self | 2
+    if u == 3:
+      px3 := x.to_i64
+      py3 := 0i64
+      mask := self | 4
+    if u == tgt:
+      pxg := x.to_i64
+      pyg := 0i64
+      mask := self | 8
+
+  for y in 1..(w + 1):
+    if mask == 15: break
+    let x0 = xor_neighbors adj[cur[0]]
+    let nv0 = (x0 ^ prev[0] ^ cur[1]) & 4095
+    if nv0 < 4096: nxt[0] := nv0
+    for x in 1..w:
+      let xadj = xor_neighbors adj[cur[x]]
+      let nv = (xadj ^ prev[x] ^ cur[x - 1] ^ cur[x + 1]) & 4095
+      if nv < 4096: nxt[x] := nv
+    let xw = xor_neighbors adj[cur[w]]
+    let nvw = (xw ^ prev[w] ^ cur[w - 1]) & 4095
+    if nvw < 4096: nxt[w] := nvw
+
+    for x in 0..(w + 1):
+      let u = nxt[x]
+      prev[x] := cur[x]
+      cur[x] := u
+      if u == 1:
+        px1 := x.to_i64
+        py1 := y.to_i64
+        mask := self | 1
+      if u == 2:
+        px2 := x.to_i64
+        py2 := y.to_i64
+        mask := self | 2
+      if u == 3:
+        px3 := x.to_i64
+        py3 := y.to_i64
+        mask := self | 4
+      if u == tgt:
+        pxg := x.to_i64
+        pyg := y.to_i64
+        mask := self | 8
+
+  let rdx2 = px2 - px1
+  let rdy2 = py2 - py1
+  let rdx3 = px3 - px1
+  let rdy3 = py3 - py1
+  let rdxg = pxg - px1
+  let rdyg = pyg - py1
+  let tdx2 = ax2 - ax1
+  let tdy2 = ay2 - ay1
+  let tdx3 = ax3 - ax1
+  let tdy3 = ay3 - ay1
+
+  for swap in 0..2:
+    let a2 = if swap == 0 then rdx2 else rdy2
+    let b2 = if swap == 0 then rdy2 else rdx2
+    let a3 = if swap == 0 then rdx3 else rdy3
+    let b3 = if swap == 0 then rdy3 else rdx3
+    let ag = if swap == 0 then rdxg else rdyg
+    let bg = if swap == 0 then rdyg else rdxg
+    for sxi in 0..2:
+      let sx = if sxi == 0 then 1i64 else -1i64
+      if sx * a2 != tdx2 or sx * a3 != tdx3: continue
+      for syi in 0..2:
+        let sy = if syi == 0 then 1i64 else -1i64
+        if sy * b2 == tdy2 and sy * b3 == tdy3:
+          return format_coords (ax1 + sx * ag) (ay1 + sy * bg) with_nl
+  return @panic "The anchors do not match any grid orientation"
+
+io solve (input: &[U8]): #[U8] =>
+  return locate_bytes input 47i64 30i64 29i64 59i64 56i64 35i64 2026u64 true
+
+@[test.suite]
+test "puzzle example":
+  let input = b"7-8\n6-9,8\n1-4,6\n5-7,6,2\n9-2,4\n3-1\n8-3"
+  use test.eq "coordinates" #[49u8, 50u8, 44u8, 50u8, 50u8] (locate_bytes &input[..] 11i64 20i64 10i64 22i64 12i64 20i64 7u64 false)
+
+@[test.suite]
+test "reflected example with negative coordinates":
+  let input = b"7-8\n6-9,8\n1-4,6\n5-7,6,2\n9-2,4\n3-1\n8-3"
+  use test.eq "coordinates" #[45u8, 49u8, 50u8, 44u8, 50u8, 50u8] (locate_bytes &input[..] (-11i64) 20i64 (-10i64) 22i64 (-12i64) 20i64 7u64 false)
+
+@[test.suite]
+test "large U64 target fallback":
+  let input = b"7-8\n1-4,4294967296\n5-7,4294967296,2\n9-2,4,4294967296\n3-1\n8-3,7,4294967296\n"
+  use test.eq "center coords" #[49u8, 49u8, 44u8, 50u8, 49u8] (locate_bytes &input[..] 11i64 20i64 10i64 22i64 12i64 20i64 4294967296u64 false)

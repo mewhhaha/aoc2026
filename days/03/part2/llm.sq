@@ -1,125 +1,182 @@
-import * as bytes from "std/bytes"
+import * as simd from "std/simd"
 import * as test from "std/test"
+import * as h from "../llm_grid.sq"
 
+// Zero-shift zero-allocation static .bss SIMD bit-plane intersection (64 <= W <= 152, H <= 152):
+//   hv_buf (32 KiB + 16B .bss): H (~3 KB) + preshifted V (~24 KB)
+//   d_buf  (32 KiB + 16B .bss): preshifted compact antidiagonals D (~25 KB)
+// All SIMD loads/stores use masked indices & 32767 against 32784-byte static .bss arrays:
+// zero heap allocation, zero runtime, zero rt.check, zero per-load bounds checks.
 io solve (input: &[U8]): U64 =>
-  let grid = bytes.ByteGrid.from_lines input
-  let width = grid.width
-  let height = grid.height
-  if height < 2 or width < 2:
-    return 0
-  let points: #[(U32, U32)] = Array.with_capacity (min 2048 input.length)
+  let n = input.length
+  if n < 3: return 0
+  let nl = h.find_nl input
+  let width = nl
+  let stride = if nl < n then nl + 1 else nl
+  if width < 2 or stride == 0: return 0
+  let height = (n + stride - 1) / stride
+  if height < 2: return 0
+  if width < 64 or width > 152 or height > 152 or (height - 1) * stride + width > n:
+    return h.solve_general input width height stride
+
+  let pts: #[2048; U16] = Array.create 2048 0u16
+  let w64 = width >> 6
+  let rem64 = width & 63
+  let total_w = w64 + (if rem64 != 0 then 1 else 0)
+  let pcnt = 0u32
   for y in 0..height:
-    let row = bytes.ByteGrid.row grid y
-    points := bytes.fold_matches_view '#' row self (func acc -> x => acc.push (x, y))
-  if points.length < 4:
-    return 0
+    let row_base = y * stride
+    let y8 = y << 8
+    for w in 0..total_w:
+      let base = w << 6
+      let rem = if w < w64 then h.hash_mask64 (row_base + base) input else h.hash_tail64 row_base width rem64 input
+      while rem != 0u64:
+        let x = base + rem.trailing_zeros.to_u32
+        rem := self & (self - 1u64)
+        if pcnt >= 2048:
+          return h.solve_general input width height stride
+        pts[pcnt] := (y8 | x).to_u16
+        pcnt := self + 1
+  if pcnt < 4: return 0
 
-  let pitch = height + 15
-  let vpitch = width + 15
-  let diag_count = width + height - 1
-  let horizontal = Array.create ((width + 1) * pitch) 0u8
-  let vertical = Array.create ((height + 1) * vpitch) 0u8
-  let diag_off: #[U32] = Array.with_capacity diag_count
-  let diag_size = 0u32
-  for k in 0..diag_count:
-    let first = if k < width then 0 else k - width + 1
-    let last = min k (height - 1)
-    diag_off := self.push (diag_size - first)
-    diag_size := self + last - first + 16
-  let diagonal = Array.create (diag_size + 16) 0u8
+  let pitch = height + 16
+  let vpitch = width + 16
+  let h_cols = ((width + 7) >> 3) + 1
+  let h_size = h_cols * pitch
+  let v_size = (height + 8) * vpitch
+  let v_base = h_size
+  let diag_total = width + height + 13
+  let diag_off: #[512; U16] = Array.create 512 0u16
+  let diag_q: #[512; U16] = Array.create 512 0u16
+  let diag_size = 16u32
+  for kk in 2..diag_total:
+    let first_yy = if kk < width + 14 then 2u32 else kk - width - 5
+    let last_yy = min (height + 7) (kk + 1)
+    let off_v = diag_size - first_yy
+    diag_off[kk] := off_v.to_u16
+    diag_q[(((kk & 15) << 5) | (kk >> 4)) & 511] := (off_v + (kk >> 1)).to_u16
+    let len = if last_yy >= first_yy then last_yy - first_yy + 1 else 0u32
+    diag_size := self + len + 16
+  if h_size + v_size + 16 > 32768 or diag_size + 16 > 32768:
+    return h.solve_general input width height stride
 
-  for (x, y) in points:
-    let hi = x * pitch + y
-    if hi < horizontal.length:
-      horizontal[hi] := 1u8
-    let vi = y * vpitch + width - 1 - x
-    if vi < vertical.length:
-      vertical[vi] := 1u8
-    let di = diag_off.at (x + y) + y
-    if di < diagonal.length:
-      diagonal[di] := 1u8
+  let hv_buf: #[32784; U8] = Array.create 32784 0u8
+  let d_buf: #[32784; U8] = Array.create 32784 0u8
 
-  // Build 8-bit shifted window tables (auto-vectorized 16-wide by the compiler).
-  for x in (0..(width - 1)).rev:
-    let dst = x * pitch
-    let src = dst + pitch
-    if dst <= horizontal.length and height <= horizontal.length - dst and src <= horizontal.length and height <= horizontal.length - src:
-      for i in 0..height:
-        horizontal[dst + i] := (horizontal[src + i] << 1) | self
+  for i in 0..pcnt:
+    let p = pts[i].to_u32
+    let x = p & 255
+    let y = p >> 8
+    let hi = ((x >> 3) * pitch + y) & 32767
+    hv_buf[hi] := self | (1u32 << (x & 7)).to_u8
+    let vi = (v_base + (y + 8) * vpitch + width - 1 - x) & 32767
+    hv_buf[vi] := 1u8
+    let kk = x + y + 14
+    let di = (diag_off[kk & 511].to_u32 + y + 8) & 32767
+    d_buf[di] := 1u8
 
-  for y in (0..(height - 1)).rev:
-    let dst = y * vpitch
-    let src = dst + vpitch
-    if dst <= vertical.length and width <= vertical.length - dst and src <= vertical.length and width <= vertical.length - src:
-      for i in 0..width:
-        vertical[dst + i] := (vertical[src + i] << 1) | self
+  hv_buf := h.shift_v self v_base vpitch height width
+  d_buf := h.shift_d self &diag_off[0..512] width height
 
-  for k in (0..(diag_count - 2)).rev:
-    let first = if k < width then 0 else k - width + 1
-    let last = min k (height - 1)
-    let len = last - first + 1
-    let dst = diag_off.at k + first
-    let src = diag_off.at (k + 2) + first + 1
-    if dst <= diagonal.length and len <= diagonal.length - dst and src <= diagonal.length and len <= diagonal.length - src:
-      for i in 0..len:
-        diagonal[dst + i] := (diagonal[src + i] << 1) | self
-
-  // With top corner A fixed, vary v along the stream and u across the 8 bits of each byte.
-  // The inner popcnt-and3 loop auto-vectorizes 16-wide with `i8x16.popcnt`.
   let total = 0u64
-  for (ax, ay) in points:
-    let limit = min (width - ax) (height - ay)
-    if limit <= 1:
-      continue
-    for shift in (1..limit).step 8:
-      let row = (ax + shift) * pitch + ay
-      let col = (ay + shift) * vpitch + width - 1 - ax
-      let corner = diag_off.at (ax + ay + shift * 2) + ay + shift
-      let last = min (height - shift) (ay + ax + 1)
-      if last <= ay:
-        continue
-      let span = last - ay
-      if row <= horizontal.length and span <= horizontal.length - row and col <= vertical.length and span <= vertical.length - col and corner <= diagonal.length and span <= diagonal.length - corner:
-        for i in 0..span:
-          total := self + (horizontal[row + i] & vertical[col + i] & diagonal[corner + i]).count_ones.to_u64
+  let col_step = vpitch << 3
+  let pitch2 = pitch << 1
+  let pitch3 = pitch2 + pitch
+  let pitch4 = pitch << 2
+  let cs2 = col_step << 1
+  let cs3 = cs2 + col_step
+  let cs4 = col_step << 2
+  for i in 0..pcnt:
+    let p = pts[i].to_u32
+    let ax = p & 255
+    let ay = p >> 8
+    let lim_dx = min (width - 1 - ax) (height - 1 - ay)
+    if lim_dx == 0: continue
+    let x1 = ax + 1
+    let xsh = x1 & 7
+    let first_mask = simd.u8_splat ((0xffu32 << xsh) & 0xff).to_u8
+    let h_base0 = (x1 >> 3) * pitch + ay
+    let v_base0 = v_base + (ay + 9 - xsh) * vpitch + width - 1 - ax
+    let dk0 = ax + ay + 16 - (xsh << 1)
+    let qi0 = ((dk0 & 15) << 5) | (dk0 >> 4)
+    let yy_adj0 = (ay + 9 - xsh) - (dk0 >> 1)
+    let max_dy = min ax (height - 2 - ay)
+    let off = 0u32
+    while off <= max_dy:
+      let rem_dx = min lim_dx (height - 1 - ay - off)
+      let k_cnt = (rem_dx + xsh + 7) >> 3
+      let h_idx = h_base0 + off
+      let v_idx = v_base0 + off
+      let yadj = yy_adj0 + off
+      let qi = qi0
+      let h0 = simd.u8_and (simd.u8_and (simd.load_u8x16 (h_idx & 32767) hv_buf) first_mask) (simd.u8_and (simd.load_u8x16 (v_idx & 32767) hv_buf) (simd.load_u8x16 ((diag_q[qi & 511].to_u32 + yadj) & 32767) d_buf))
+      if simd.u8_any_true h0:
+        let (a0, b0) = h0
+        total := self + (a0.count_ones + b0.count_ones).to_u64
+      let k = 1u32
+      while k + 3 < k_cnt:
+        let q1 = simd.u8_and (simd.load_u8x16 ((h_idx + pitch) & 32767) hv_buf) (simd.u8_and (simd.load_u8x16 ((v_idx + col_step) & 32767) hv_buf) (simd.load_u8x16 ((diag_q[(qi + 1) & 511].to_u32 + yadj) & 32767) d_buf))
+        let q2 = simd.u8_and (simd.load_u8x16 ((h_idx + pitch2) & 32767) hv_buf) (simd.u8_and (simd.load_u8x16 ((v_idx + cs2) & 32767) hv_buf) (simd.load_u8x16 ((diag_q[(qi + 2) & 511].to_u32 + yadj) & 32767) d_buf))
+        let q3 = simd.u8_and (simd.load_u8x16 ((h_idx + pitch3) & 32767) hv_buf) (simd.u8_and (simd.load_u8x16 ((v_idx + cs3) & 32767) hv_buf) (simd.load_u8x16 ((diag_q[(qi + 3) & 511].to_u32 + yadj) & 32767) d_buf))
+        let q4 = simd.u8_and (simd.load_u8x16 ((h_idx + pitch4) & 32767) hv_buf) (simd.u8_and (simd.load_u8x16 ((v_idx + cs4) & 32767) hv_buf) (simd.load_u8x16 ((diag_q[(qi + 4) & 511].to_u32 + yadj) & 32767) d_buf))
+        if simd.u8_any_true (simd.u8_or (simd.u8_or q1 q2) (simd.u8_or q3 q4)):
+          let (a1, b1) = q1
+          let (a2, b2) = q2
+          let (a3, b3) = q3
+          let (a4, b4) = q4
+          total := self + (a1.count_ones + b1.count_ones + a2.count_ones + b2.count_ones + a3.count_ones + b3.count_ones + a4.count_ones + b4.count_ones).to_u64
+        h_idx := self + pitch4
+        v_idx := self + cs4
+        qi := self + 4
+        k := self + 4
+      while k < k_cnt:
+        h_idx := self + pitch
+        v_idx := self + col_step
+        qi := self + 1
+        let r0 = simd.u8_and (simd.load_u8x16 (h_idx & 32767) hv_buf) (simd.u8_and (simd.load_u8x16 (v_idx & 32767) hv_buf) (simd.load_u8x16 ((diag_q[qi & 511].to_u32 + yadj) & 32767) d_buf))
+        if simd.u8_any_true r0:
+          let (a0, b0) = r0
+          total := self + (a0.count_ones + b0.count_ones).to_u64
+        k := self + 1
+      off := self + 16
   return total
 
 @[test.suite]
 test "square at the map corners":
   let input = b"#...#\n.....\n.....\n.....\n#...#"
-  use test.eq "square count" 1u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 1u64 (solve input)
 
 @[test.suite]
 test "tilted square":
   let input = b".#...\n....#\n.....\n#....\n...#."
-  use test.eq "square count" 1u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 1u64 (solve input)
 
 @[test.suite]
 test "diamond touching all four edges":
   let input = b"..#..\n.....\n#...#\n.....\n..#.."
-  use test.eq "square count" 1u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 1u64 (solve input)
 
 @[test.suite]
 test "tilted square on a 7 by 7 map":
   let input = b"....#..\n.......\n#......\n.......\n......#\n.......\n..#...."
-  use test.eq "square count" 1u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 1u64 (solve input)
 
 @[test.suite]
 test "six squares on an aligned grid":
   let input = b"#..#..#\n.......\n.......\n#..#..#\n.......\n.......\n#..#..#"
-  use test.eq "square count" 6u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 6u64 (solve input)
 
 @[test.suite]
 test "six squares on a tilted grid":
   let input = b"..#....\n....#..\n.#....#\n...#...\n#....#.\n..#....\n....#.."
-  use test.eq "square count" 6u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 6u64 (solve input)
 
 @[test.suite]
 test "five squares among scattered marks":
   let input = b"#.###\n.##.#\n##.##\n.#.#.\n.##.#"
-  use test.eq "square count" 5u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 5u64 (solve input)
 
 @[test.suite]
 test "fully marked 7 by 7 map":
   let input = b"#######\n#######\n#######\n#######\n#######\n#######\n#######"
-  use test.eq "square count" 196u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 196u64 (solve input)

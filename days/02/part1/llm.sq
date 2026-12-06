@@ -1,74 +1,88 @@
-import * as bytes from "std/bytes"
+import * as simd from "std/simd"
 import * as test from "std/test"
 
-func color_rank (c: U8): U32 => case c of
-  'r' => 0
-  'o' => 1
-  'y' => 2
-  'g' => 3
-  'b' => 4
-  'v' => 5
-  _ => @panic "expected a waypoint color"
+// (c >> 2) & 7 maps 'b'->0(4), 'g'->1(3), 'o'->3(1), 'r'->4(0), 'v'->5(5), 'y'->6(2).
+@[inline]
+func rank_scalar (c: U8): U32 =>
+  return (0x0250_1034u32 >> (((c.to_u32 >> 2) & 7) << 2)) & 7
 
 @[cold]
-func solve_with_whitespace (s: &[U8]): U64 =>
+func solve_slow (s: &[U8]): U32 =>
   let last = 0u32
   let laps = 0u32
   for i in 0..s.length:
     let c = s[i]
-    if bytes.is_whitespace c:
-      continue
-    let rank = color_rank c
-    if rank <= last:
-      laps := self + 1
+    if c <= 32u8: continue
+    let rank = rank_scalar c
+    if rank <= last: laps := self + 1
     last := rank
-  return 6 * laps.to_u64 + last.to_u64
+  return 6 * laps + last
 
-func trim_ascii (input: &[U8]): &[U8] =>
-  let start = 0u32
+io solve (input: &[U8]): U32 =>
   let end = input.length
-  for ever:
-    if start >= end or not (bytes.is_whitespace (input.at start)):
-      break
-    start := self + 1
-  for ever:
-    if end <= start or not (bytes.is_whitespace (input.at (end - 1))):
-      break
+  while end > 0 and input[end - 1] <= 32u8:
     end := self - 1
-  return input.slice_clamped start end
-
-io solve (input: &[U8]): U64 =>
-  let s = trim_ascii input
-  if s.length == 0:
-    return 0
-  let lo = 255u8
-  for i in 0..s.length:
-    if s[i] < lo:
-      lo := s[i]
-  if lo <= 32u8:
-    return solve_with_whitespace s
-  let wraps = if color_rank s[0] == 0 then 1u32 else 0u32
-  for i in 1..s.length:
-    if color_rank s[i] <= color_rank s[i - 1]:
-      wraps := self + 1
-  return 6 * wraps.to_u64 + (color_rank s[s.length - 1]).to_u64
+  if end == 0: return 0
+  if end > 3840: return solve_slow input
+  let tbl = simd.u8x16 #[4u8, 3u8, 0u8, 1u8, 0u8, 5u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+  let mask7 = simd.u8_splat 7u8
+  let prev_r = simd.u8_splat 0u8
+  let min_b = simd.u8_splat 255u8
+  let acc0 = simd.u8_splat 0u8
+  let acc1 = simd.u8_splat 0u8
+  let pos = 0u32
+  if end >= 32:
+    let lim = end - 32
+    while pos <= lim:
+      let c0 = simd.load_u8x16 pos input
+      let c1 = simd.load_u8x16 (pos + 16) input
+      min_b := simd.u8_min self (simd.u8_min c0 c1)
+      let r0 = simd.u8_swizzle tbl (simd.u8_and (simd.u8_shr 2 c0) mask7)
+      let r1 = simd.u8_swizzle tbl (simd.u8_and (simd.u8_shr 2 c1) mask7)
+      acc0 := simd.u8_sub self (simd.u8_le r0 (simd.u8_slide_right_1 prev_r r0))
+      acc1 := simd.u8_sub self (simd.u8_le r1 (simd.u8_slide_right_1 r0 r1))
+      prev_r := r1
+      pos := self + 32
+  let wraps = simd.u8_sum_all (simd.u8_add acc0 acc1)
+  let last = (simd.u8_extract 15 prev_r).to_u32
+  let tail_ws = false
+  for i in pos..end:
+    let c = input[i]
+    if c <= 32u8:
+      tail_ws := true
+      break
+    let r = rank_scalar c
+    if r <= last: wraps := self + 1
+    last := r
+  if tail_ws or simd.u8_any_le min_b (simd.u8_splat 32u8):
+    return solve_slow input
+  return 6 * wraps + last
 
 @[test.suite]
 test "forward moves across the cycle":
   let input = b"obbvb"
-  use test.eq "distance" 16u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 16u32 (solve input)
 
 @[test.suite]
 test "colors in order":
   let input = b"roygbv"
-  use test.eq "distance" 11u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 11u32 (solve input)
 
 @[test.suite]
 test "colors in reverse order":
   let input = b"vbgyor"
-  use test.eq "distance" 30u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 30u32 (solve input)
 
 @[test.suite]
 test "repeated violet":
   let input = b"vvvvvv"
-  use test.eq "distance" 35u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 35u32 (solve input)
+
+@[test.suite]
+test "embedded and leading whitespace with simd path":
+  let input = b"roygbvroygbvroygbvroygbvroygbvroygbv\n"
+  use test.eq "distance" 41u32 (solve input)
+  let ws = b"  obb \t\r\nvb\n"
+  use test.eq "whitespace" 16u32 (solve ws)
+  let lead_simd = b" roygbvroygbvroygbvroygbvroygbvroygbv\n"
+  use test.eq "leading whitespace simd" 41u32 (solve lead_simd)

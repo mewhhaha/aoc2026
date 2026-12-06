@@ -1,76 +1,71 @@
-import * as bytes from "std/bytes"
+import * as simd from "std/simd"
 import * as test from "std/test"
 
-func color_pos (c: U8): U32 => case c of
-  'o' => 1
-  'y' => 2
-  'g' => 3
-  'b' => 4
-  'v' => 5
-  'r' => 6
-  _ => @panic "expected a waypoint color"
+// (c >> 2) & 7 maps 'b'->0(4), 'g'->1(3), 'o'->3(1), 'r'->4(6), 'v'->5(5), 'y'->6(2).
+@[inline]
+func pos_scalar (c: U8): U32 =>
+  return (0x0256_1034u32 >> (((c.to_u32 >> 2) & 7) << 2)) & 7
 
 @[cold]
-func solve_with_whitespace (s: &[U8]): U64 =>
+func solve_slow (s: &[U8]): U32 =>
   let count = 0u32
   let nearest = 6u32
   for i in 0..s.length:
     let c = s[i]
-    if bytes.is_whitespace c:
-      continue
-    nearest := min self (color_pos c)
+    if c <= 32u8: continue
+    nearest := min self (pos_scalar c)
     count := self + 1
-  return 6 * count.to_u64 + nearest.to_u64 - 6
+  if count == 0: return 0
+  return 6 * count + nearest - 6
 
-func trim_ascii (input: &[U8]): &[U8] =>
-  let start = 0u32
+io solve (input: &[U8]): U32 =>
   let end = input.length
-  for ever:
-    if start >= end or not (bytes.is_whitespace (input.at start)):
-      break
-    start := self + 1
-  for ever:
-    if end <= start or not (bytes.is_whitespace (input.at (end - 1))):
-      break
+  while end > 0 and input[end - 1] <= 32u8:
     end := self - 1
-  return input.slice_clamped start end
-
-io solve (input: &[U8]): U64 =>
-  let s = trim_ascii input
-  if s.length == 0:
-    return 0
-  let lo = 255u8
-  for i in 0..s.length:
-    if s[i] < lo:
-      lo := s[i]
-  if lo <= 32u8:
-    return solve_with_whitespace s
-  let nearest = 6u32
-  for i in 0..s.length:
-    nearest := min self (color_pos s[i])
-  return 6 * s.length.to_u64 + nearest.to_u64 - 6
+  if end == 0: return 0
+  let vo = simd.u8_splat 'o'
+  let min_b = simd.u8_splat 255u8
+  let has_o = simd.u8_splat 0u8
+  let blocks = end >> 4
+  for b in 0..blocks:
+    let chunk = simd.load_u8x16 (b << 4) input
+    min_b := simd.u8_min self chunk
+    has_o := simd.u64_or self (simd.u8_eq chunk vo)
+  let tail_ws = false
+  let tail_o = false
+  for i in (blocks << 4)..end:
+    let c = input[i]
+    if c <= 32u8:
+      tail_ws := true
+      break
+    if c == 'o': tail_o := true
+  if tail_ws or simd.u64_any_true (simd.u8_le min_b (simd.u8_splat 32u8)) or not (tail_o or simd.u64_any_true has_o):
+    return solve_slow input
+  return 6 * end - 5
 
 @[test.suite]
 test "group red, blue and yellow":
   let input = b"rybryb"
-  use test.eq "distance" 32u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 32u32 (solve input)
 
 @[test.suite]
 test "group repeated violet":
   let input = b"vrvbvg"
-  use test.eq "distance" 33u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 33u32 (solve input)
 
 @[test.suite]
 test "skip unused colors":
   let input = b"groovyyoyo"
-  use test.eq "distance" 55u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 55u32 (solve input)
 
 @[test.suite]
 test "three full cycles":
   let input = b"roygbvroygbvroygbv"
-  use test.eq "distance" 103u64 (solve (&input[0..input.length]))
+  use test.eq "distance" 103u32 (solve input)
 
 @[test.suite]
-test "skip whitespace between colors":
-  let input = b"ryb \t\r\nryb"
-  use test.eq "distance" 32u64 (solve (&input[0..input.length]))
+test "skip whitespace between and before colors":
+  let input = b"  ryb \t\r\nryb\n"
+  use test.eq "distance" 32u32 (solve input)
+  let lead_simd = b" roygbvroygbvroygbv\n"
+  use test.eq "leading whitespace simd" 103u32 (solve lead_simd)

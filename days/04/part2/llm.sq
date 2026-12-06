@@ -1,54 +1,187 @@
-import * as bytes from "std/bytes"
 import * as simd from "std/simd"
 import * as test from "std/test"
 
-const COLOR_LUT: bytes.AsciiLut = #run (bytes.ascii_lut #[
-  ('b', 1u8), ('g', 2u8), ('o', 4u8), ('r', 8u8), ('v', 16u8), ('y', 32u8), ('?', 0xffu8)
-] 0u8)
+// Perfect 3-bit hash (c >> 2) & 7 maps {b,g,o,r,v,y} -> codes 1..6 in bits 5..7 ('?' -> 0).
+@[inline]
+func extract_planes16 (chunk: simd.U8x16): (U32, U32, U32, U32) =>
+  let lut = simd.u8x16 #[0x20u8, 0x40u8, 0u8, 0x60u8, 0x80u8, 0xa0u8, 0xc0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+  let codes = simd.u8_swizzle lut (simd.u64_and (simd.u8_shr 2 chunk) (simd.u8_splat 7u8))
+  let m2 = simd.u8_bitmask codes
+  let c1 = simd.u8_add codes codes
+  let m1 = simd.u8_bitmask c1
+  let m0 = simd.u8_bitmask (simd.u8_add c1 c1)
+  let del = simd.u8_bitmask (simd.u8_le chunk (simd.u8_splat 32u8))
+  return (m0, m1, m2, del)
 
-func fits (barcode: #[U8]) -> (length: U32) -> (period: U32): Bool =>
-  let zero = simd.u8_splat 0u8
-  let columns = min period (length - period)
-  for residue in (0..columns).step 16:
-    let mask = simd.load_u8x16 residue barcode
-    for at in ((residue + period)..length).step period:
-      mask := simd.u64_and self (simd.load_u8x16 at barcode)
-      if simd.u64_any_true (simd.u8_eq mask zero):
-        return false
-  return true
+@[inline]
+func compact3 (m0: U32) -> (m1: U32) -> (m2: U32) -> (del_in: U32): (U64, U64, U64, U32) =>
+  if del_in == 0:
+    return (m0.to_u64, m1.to_u64, m2.to_u64, 16)
+  let del = del_in
+  let all = m0.to_u64 | (m1.to_u64 << 16u64) | (m2.to_u64 << 32u64)
+  let k = 0u32
+  while del != 0:
+    let b = del.trailing_zeros - k
+    del := self & (self - 1)
+    k := self + 1
+    let low = ((1 << b) - 1).to_u64 * 0x0001_0001_0001u64
+    let hi = 0x7fff_7fff_7fffu64 ^ low
+    all := (self & low) | ((self >> 1u64) & hi)
+  return (all & 0xffffu64, (all >> 16u64) & 0xffffu64, (all >> 32u64) & 0xffffu64, 16 - k)
 
-io solve (input: own #[U8]): U64 =>
-  let barcode = bytes.compact_translate_view COLOR_LUT (&input[0..input.length])
-  let length = barcode.length
-  for _ in 0..16:
-    barcode := self.push 255u8
+@[inline]
+func sw (lo: U64) -> (hi: U64) -> (sh: U64): U64 =>
+  return (lo >> sh) | ((hi << 1u64) << (63u64 - sh))
 
-  // Pick the densest 16-byte anchor window near the start for fast period rejection.
-  let best_off = 0u32
-  let best_known = 0u32
-  let scan_limit = min length 512
-  let all255 = simd.u8_splat 255u8
-  if scan_limit >= 16:
-    for off in (0..(scan_limit - 15)).step 16:
-      let cnt = (simd.u8_bitmask (simd.u8_ne (simd.load_u8x16 off barcode) all255)).count_ones
-      if cnt > best_known:
-        best_known := cnt
-        best_off := off
-  let anchor = simd.load_u8x16 best_off barcode
-  let zero = simd.u8_splat 0u8
+@[cold]
+func solve_huge (input: &[U8]): U64 =>
+  let n = input.length
+  let len = 0u32
+  for i in 0..n:
+    if input[i] > 32u8: len := self + 1
+  if len <= 1: return len.to_u64
+  for[period] p in 1..len:
+    for col in 0..p:
+      let color = 0u8
+      let idx = 0u32
+      let want = col
+      for i in 0..n:
+        let c = input[i]
+        if c > 32u8:
+          if idx == want:
+            if c != '?':
+              if color != 0u8 and c != color: continue[period]
+              color := c
+            want := self + p
+          idx := self + 1
+    return p.to_u64
+  return len.to_u64
 
-  for period in 1..length:
-    let next1 = best_off + period
-    if next1 < length:
-      let m1 = simd.u64_and anchor (simd.load_u8x16 next1 barcode)
-      if simd.u64_any_true (simd.u8_eq m1 zero):
-        continue
-      let next2 = next1 + period
-      if next2 < length and simd.u64_any_true (simd.u8_eq (simd.u64_and m1 (simd.load_u8x16 next2 barcode)) zero):
-        continue
-    if fits barcode length period:
-      return period.to_u64
-  return length.to_u64
+io solve (input: &[U8]): U64 =>
+  let p0: #[1024; U64] = Array.create 1024 0u64
+  let p1: #[1024; U64] = Array.create 1024 0u64
+  let p2: #[1024; U64] = Array.create 1024 0u64
+  let n = input.length
+  if n >= 65408: return solve_huge input
+  let len = 0u32
+  let w0 = 0u64
+  let w1 = 0u64
+  let w2 = 0u64
+  let bit_pos = 0u32
+  let word_idx = 0u32
+
+  let blocks = n >> 4
+  for b in 0..blocks:
+    let (m0, m1, m2, del) = extract_planes16 (simd.load_u8x16 (b << 4) input)
+    let (r0, r1, r2, cnt) = compact3 m0 m1 m2 del
+    if cnt > 0:
+      let sh = bit_pos.to_u64
+      w0 := self | (r0 << sh)
+      w1 := self | (r1 << sh)
+      w2 := self | (r2 << sh)
+      bit_pos := self + cnt
+      len := self + cnt
+      if bit_pos >= 64:
+        p0[word_idx & 1023] := w0
+        p1[word_idx & 1023] := w1
+        p2[word_idx & 1023] := w2
+        word_idx := self + 1
+        bit_pos := self - 64
+        let rem_sh = (cnt - bit_pos).to_u64
+        w0 := if bit_pos == 0 then 0u64 else r0 >> rem_sh
+        w1 := if bit_pos == 0 then 0u64 else r1 >> rem_sh
+        w2 := if bit_pos == 0 then 0u64 else r2 >> rem_sh
+
+  for i in (blocks << 4)..n:
+    let c = input[i]
+    if c > 32u8:
+      let code = (0x0654_3021u32 >> (((c.to_u32 >> 2) & 7) << 2)) & 7
+      let sh = bit_pos.to_u64
+      w0 := self | ((code & 1).to_u64 << sh)
+      w1 := self | (((code >> 1) & 1).to_u64 << sh)
+      w2 := self | ((code >> 2).to_u64 << sh)
+      bit_pos := self + 1
+      len := self + 1
+      if bit_pos == 64:
+        p0[word_idx & 1023] := w0
+        p1[word_idx & 1023] := w1
+        p2[word_idx & 1023] := w2
+        word_idx := self + 1
+        bit_pos := 0
+        w0 := 0u64
+        w1 := 0u64
+        w2 := 0u64
+
+  p0[word_idx & 1023] := w0
+  p1[word_idx & 1023] := w1
+  p2[word_idx & 1023] := w2
+  if len <= 1: return len.to_u64
+
+  // Densest anchor among the first 8 full words.
+  let best_w = 0u32
+  let best_cnt = 0u32
+  for w in 0..(min word_idx 8):
+    let cnt = (p0[w] | p1[w] | p2[w]).count_ones
+    if cnt > best_cnt:
+      best_cnt := cnt
+      best_w := w
+
+  let a0 = p0[best_w]
+  let a1 = p1[best_w]
+  let a2 = p2[best_w]
+  let ak = a0 | a1 | a2
+  let ab = best_w << 6
+  let w_lim = if len >= ab + 64 then len - ab - 64 else 0u32
+
+  let p = 1u32
+  while p < len:
+    let wi = (ab + p) >> 6
+    let lo0 = p0[wi & 1023]
+    let hi0 = p0[(wi + 1) & 1023] << 1u64
+    let lo1 = p1[wi & 1023]
+    let hi1 = p1[(wi + 1) & 1023] << 1u64
+    let lo2 = p2[wi & 1023]
+    let hi2 = p2[(wi + 1) & 1023] << 1u64
+    let lim_p = min (p + (64 - ((ab + p) & 63))) len
+    for[period] q in p..lim_p:
+      if q <= w_lim:
+        let sh = ((ab + q) & 63).to_u64
+        let rsh = 63u64 - sh
+        let b0 = (lo0 >> sh) | (hi0 << rsh)
+        let b1 = (lo1 >> sh) | (hi1 << rsh)
+        let b2 = (lo2 >> sh) | (hi2 << rsh)
+        if (ak & (b0 | b1 | b2) & ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2))) != 0u64:
+          continue[period]
+
+      let cols = min q (len - q)
+      let rw = 0u32
+      let r = 0u32
+      while r < cols:
+        let rc = cols - r
+        let cm = if rc >= 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << rc.to_u64) - 1u64
+        let m0 = p0[rw & 1023] & cm
+        let m1 = p1[rw & 1023] & cm
+        let m2 = p2[rw & 1023] & cm
+        let at = r + q
+        while at < len:
+          let rem = len - at
+          let mask = if rem >= 64 then cm else cm & ((1u64 << rem.to_u64) - 1u64)
+          let aw = at >> 6
+          let ash = (at & 63).to_u64
+          let b0 = (sw p0[aw & 1023] p0[(aw + 1) & 1023] ash) & mask
+          let b1 = (sw p1[aw & 1023] p1[(aw + 1) & 1023] ash) & mask
+          let b2 = (sw p2[aw & 1023] p2[(aw + 1) & 1023] ash) & mask
+          if ((m0 | m1 | m2) & (b0 | b1 | b2) & ((m0 ^ b0) | (m1 ^ b1) | (m2 ^ b2))) != 0u64:
+            continue[period]
+          m0 := self | b0
+          m1 := self | b1
+          m2 := self | b2
+          at := self + q
+        rw := self + 1
+        r := self + 64
+      return q.to_u64
+    p := lim_p
+  return len.to_u64
 
 @[test.suite]
 test "puzzle example":
@@ -59,3 +192,11 @@ test "puzzle example":
 test "conflicting colors across line breaks":
   let input = b"r\r\n?\nb"
   use test.eq "instructions" 3u64 (solve input)
+
+@[test.suite]
+test "edge cases":
+  use test.eq "empty" 0u64 (solve b"")
+  use test.eq "single" 1u64 (solve b"r")
+  use test.eq "wildcards" 1u64 (solve b"?????\n???\r\n")
+  use test.eq "sparse prefix" 3u64 (solve b"????????????????????????????????????????????????????????????????????r???b")
+  use test.eq "sparse prefix conflict" 3u64 (solve b"????????????????????????????????????????????????????????????????????r?b")

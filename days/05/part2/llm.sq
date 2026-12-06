@@ -1,46 +1,267 @@
-import { parse_buttons, with_press } from "../llm_buttons"
-import * as array from "std/array"
+import { parse_next_button, morton_div2, spread8, word_oct, word_bksp, replace_one_bl, step_misc, f0_init, f0_step, f123_chunk, f123_bits, split_shift } from "../llm_buttons"
 import * as test from "std/test"
 
-const display_limit: U32 = 10000
-type Search is data = $Search { seen: #[Bool], pending: #[U16], tail: U32, total: U32 }
+type BfsState is data = $BfsState {
+  seen: #[256; U64],
+  cur: #[256; U64],
+  nxt: #[256; U64],
+  tmp: #[256; U64],
+  seen_cnt: U32,
+  wave_cnt: U32,
+  min_w: 0..158,
+  max_w: 0..158,
+}
 
 @[inline]
-func expand (bounds: (U32, U32)) -> (search: own Search) -> (press: U64 -> U64): Search =>
-  let (start, end) = bounds
-  let $Search { seen, pending, tail, total } = search
-  for i in start..end:
-    let result = press (pending.at i).to_u64
-    let next = result.to_u32
-    if result < display_limit.to_u64 and next < seen.length and not seen[next]:
-      seen[next] := true
-      // Each display can enter the queue once, so it fits in this buffer.
-      if tail >= pending.length:
-        return @panic "Display queue is full"
-      pending[tail] := next.to_u16
-      tail := self + 1
-      total := self + next
-  return $Search { seen, pending, tail, total }
+func step_digits (st: own BfsState) -> (dig_mask: U64): BfsState =>
+  let lim = if st.max_w < 16 then st.max_w else 16u32
+  for w in st.min_w..lim:
+    let v = st.cur[w]
+    let base = w << 6
+    while v != 0u64:
+      let x = base + v.trailing_zeros.to_u32
+      v := self & (self - 1u64)
+      if x < 1000:
+        let dst = x * 10
+        let dw = dst >> 6
+        let (dlo, dhi) = split_shift dig_mask (dst & 63).to_u64
+        st.nxt[dw] := self | dlo
+        st.nxt[dw + 1] := self | dhi
+  return st
 
+@[inline]
+func step_mul8 (st: own BfsState): BfsState =>
+  let mw: U32 = st.max_w
+  let lim = if mw < 20 then mw else 20u32
+  for w in st.min_w..lim:
+    let v = st.cur[w]
+    if v != 0u64:
+      let base = w << 3
+      for bi in 0..8:
+        st.nxt[base + bi] := self | (spread8 ((v >> (bi << 3).to_u64) & 0xffu64))
+  return st
+
+@[inline]
+func step_oct (st: own BfsState): BfsState =>
+  let lim = if st.max_w < 64 then st.max_w else 64u32
+  for w in st.min_w..lim:
+    let v = st.cur[w]
+    if v != 0u64:
+      let (ob, lo, hi) = word_oct w v
+      let ow = ob >> 6
+      let (lo0, lo1) = split_shift lo (ob & 63).to_u64
+      st.nxt[ow & 255] := self | lo0
+      st.nxt[(ow + 1) & 255] := self | lo1
+      let hb = ob + 60
+      let hw = hb >> 6
+      let (hi0, hi1) = split_shift hi (hb & 63).to_u64
+      st.nxt[hw & 255] := self | hi0
+      st.nxt[(hw + 1) & 255] := self | hi1
+  return st
+
+@[inline]
+func step_bksp (st: own BfsState): BfsState =>
+  for bw in st.min_w..st.max_w:
+    let bv = st.cur[bw]
+    if bv != 0u64:
+      let (t0, bm) = word_bksp bw bv
+      let tw = t0 >> 6
+      let (blo, bhi) = split_shift bm (t0 & 63).to_u64
+      st.nxt[tw & 255] := self | blo
+      st.nxt[(tw + 1) & 255] := self | bhi
+  return st
+
+@[inline]
+func step_misc_all (st: own BfsState) -> (nb: 0..=32) -> (b_kind: #[32; U8]) -> (b_a: #[32; U32]) -> (b_aux: #[32; U32]): BfsState =>
+  for j in 0..nb:
+    let kind = b_kind[j].to_u32
+    let a = b_a[j]
+    let aux = b_aux[j]
+    let lim_w = if kind <= 2 then min st.max_w ((aux >> 6) + 1) else st.max_w
+    if st.min_w < lim_w:
+      for w in st.min_w..lim_w:
+        let v = st.cur[w]
+        let base = w << 6
+        while v != 0u64:
+          let x = base + v.trailing_zeros.to_u32
+          v := self & (self - 1u64)
+          let y = step_misc kind a aux x
+          let wi = (y >> 6) & 255
+          st.nxt[wi] := self | (1u64 << (y & 63).to_u64)
+  return st
+
+@[inline]
+func step_replace_sparse (st: own BfsState) -> (nrep: 0..=16) -> (rep_a: #[16; U8]) -> (rep_b: #[16; U8]): BfsState =>
+  for w in st.min_w..st.max_w:
+    let v = st.cur[w]
+    let base = w << 6
+    while v != 0u64:
+      let x = base + v.trailing_zeros.to_u32
+      v := self & (self - 1u64)
+      for r in 0..nrep:
+        let ra = rep_a[r].to_u32
+        let y = replace_one_bl x ra (rep_b[r].to_i32 - ra.to_i32)
+        let wi = (y >> 6) & 255
+        st.nxt[wi] := self | (1u64 << (y & 63).to_u64)
+  return st
+
+@[inline]
+func step_replace_dense (st: own BfsState) -> (ra: U32) -> (rb: U32): BfsState =>
+  let (dir, rem_r, sh, rsh) = f0_init ra rb
+  let carry = 0u64
+  for wi in 0..157:
+    let idx = if dir == 1 then wi else 156 - wi
+    let (out_w, nc, nr) = f0_step st.cur[idx] rem_r dir sh rsh carry
+    st.tmp[idx] := out_w
+    carry := nc
+    rem_r := nr
+  let chunks = if ra == 0 then 120u32 else 136u32
+  for ci in 0..chunks:
+    let (src, dst, mask) = f123_chunk ci ra rb
+    let sw = src >> 6
+    let ss = (src & 63).to_u64
+    let lo = st.tmp[sw & 255]
+    let hi = st.tmp[(sw + 1) & 255]
+    let bits = f123_bits lo hi ss mask
+    if bits != 0u64:
+      let (clo, chi) = split_shift bits ss
+      st.tmp[sw & 255] := lo ^ clo
+      st.tmp[(sw + 1) & 255] := hi ^ chi
+      let dw = dst >> 6
+      let (dlo, dhi) = split_shift bits (dst & 63).to_u64
+      st.tmp[dw & 255] := self | dlo
+      st.tmp[(dw + 1) & 255] := self | dhi
+  for rw in 0..157:
+    st.nxt[rw] := self | st.tmp[rw]
+  return st
+
+@[inline]
+func merge_wave (st: own BfsState) -> (has_div2: Bool): BfsState =>
+  let next_min: 0..158 = 157
+  let next_max: 0..158 = 0
+  let next_cnt = 0u32
+  for mw in 0..157:
+    let s = st.seen[mw]
+    let d2 = if has_div2 and mw < 79 then ((morton_div2 st.cur[mw << 1]) | ((morton_div2 st.cur[(mw << 1) + 1]) << 32u64)) else 0u64
+    let vm = if mw == 156 then 0xffffu64 else 0xffff_ffff_ffff_ffffu64
+    let nw = (st.nxt[mw] | d2) & vm & s.bit_not
+    st.nxt[mw] := 0u64
+    st.cur[mw] := nw
+    if nw != 0u64:
+      st.seen[mw] := s | nw
+      if next_min == 157 and mw < 158: next_min := mw
+      let m1 = mw + 1
+      if m1 < 158: next_max := m1
+      next_cnt := self + nw.count_ones.to_u32
+  st.seen_cnt := self + next_cnt
+  st.wave_cnt := next_cnt
+  st.min_w := next_min
+  st.max_w := next_max
+  return st
+
+// Word-level bitset BFS over 0..9999 (157 U64 words) using flat zero-runtime $BfsState:
+// - [/2]: fused Morton compact inside merge_wave
+// - [*8]: magic-mul word-level spread (step_mul8)
+// - [oct]: zero-loop 6-byte + 2-byte word spread (step_oct)
+// - [bksp]: 8-window branchless word reduction (step_bksp)
+// - [0]..[9]: fused dig_mask << (10*x) for x < 1000 (step_digits)
+// - [a->b] (0..9): adaptive 4-step word-level replace for dense waves, bit-loop for sparse waves
 io solve (input: &[U8]): U64 =>
-  let buttons = parse_buttons input
-  let seen = array.fill display_limit false
-  let pending = array.fill display_limit 0u16
-  seen[0] := true
-  let search = $Search { seen, pending, tail: 1, total: 0 }
-  let start = 0u32
-  for ever:
-    let end = search.tail
-    if start == end:
-      break
-    let range = (start, end)
-    // Choose the operation once for this group of newly reached displays.
-    for button in buttons:
-      search := with_press button self (expand range)
-    start := end
-  return search.total.to_u64
+  let b_kind: #[32; U8] = Array.create 32 0u8
+  let b_a: #[32; U32] = Array.create 32 0u32
+  let b_aux: #[32; U32] = Array.create 32 0u32
+  let rep_a: #[16; U8] = Array.create 16 0u8
+  let rep_b: #[16; U8] = Array.create 16 0u8
+
+  let nb = 0u32
+  let nrep = 0u32
+  let dig_mask = 0u64
+  let has_div2 = false
+  let has_mul8 = false
+  let has_oct = false
+  let has_bksp = false
+  let pos = 0u32
+
+  while pos < input.length:
+    let (next_pos, kind, a64, b64) = parse_next_button input pos
+    if kind == 0: break
+    pos := next_pos
+    if kind == 5: has_oct := true
+    else kind == 6: has_bksp := true
+    else kind == 3 and a64 == 2u64: has_div2 := true
+    else kind == 2 and a64 == 8u64: has_mul8 := true
+    else kind == 1 and a64 <= 9u64: dig_mask := self | (1u64 << a64)
+    else kind == 4 and a64 <= 9u64 and b64 <= 9u64:
+      if a64 != b64 and nrep < 16:
+        rep_a[nrep] := a64.to_u8
+        rep_b[nrep] := b64.to_u8
+        nrep := self + 1
+    else:
+      if (kind == 2 and (a64 <= 1u64 or a64 >= 10000u64)) or (kind == 3 and (a64 <= 1u64 or a64 >= 10000u64)) or (kind == 1 and a64 >= 10000u64):
+        continue
+      if kind == 4 and (a64 > 9u64 or a64 == b64 or b64 >= 10000u64):
+        continue
+      if nb < 32:
+        b_kind[nb] := kind.to_u8
+        b_a[nb] := a64.to_u32
+        b_aux[nb] := if kind == 3 then ((524288u32 + a64.to_u32 - 1) / a64.to_u32) else (if kind == 2 then (9999u32 / a64.to_u32) else (if kind == 1 then ((9999u32 - a64.to_u32) / 10u32) else (b64.to_i32 - a64.to_i32).to_u32))
+        nb := self + 1
+
+  let st = $BfsState {
+    seen: Array.create 256 0u64,
+    cur: Array.create 256 0u64,
+    nxt: Array.create 256 0u64,
+    tmp: Array.create 256 0u64,
+    seen_cnt: 1u32,
+    wave_cnt: 1u32,
+    min_w: 0,
+    max_w: 1,
+  }
+  st.seen[0] := 1u64
+  st.cur[0] := 1u64
+
+  while st.wave_cnt != 0:
+    if dig_mask != 0u64 and st.min_w < 16: st := step_digits self dig_mask
+    if has_mul8 and st.min_w < 20: st := step_mul8 self
+    if has_oct and st.min_w < 64: st := step_oct self
+    if has_bksp: st := step_bksp self
+    if nb > 0 and nb <= 32: st := step_misc_all self nb b_kind b_a b_aux
+    if nrep > 0 and nrep <= 16:
+      if st.wave_cnt < 64: st := step_replace_sparse self nrep rep_a rep_b
+      else:
+        for r in 0..nrep:
+          st := step_replace_dense self rep_a[r].to_u32 rep_b[r].to_u32
+
+    st := merge_wave self has_div2
+    if st.seen_cnt == 10000: return 49995000u64
+
+  if st.seen_cnt > 5000:
+    let total = 49995000u64
+    for sw in 0..157:
+      let vm = if sw == 156 then 0xffffu64 else 0xffff_ffff_ffff_ffffu64
+      let unset = st.seen[sw].bit_not & vm
+      let base = (sw << 6).to_u64
+      while unset != 0u64:
+        total := self - (base + unset.trailing_zeros.to_u64)
+        unset := self & (self - 1u64)
+    return total
+
+  let total = 0u64
+  for sw in 0..157:
+    let v = st.seen[sw]
+    let base = (sw << 6).to_u64
+    while v != 0u64:
+      total := self + base + v.trailing_zeros.to_u64
+      v := self & (self - 1u64)
+  return total
 
 @[test.suite]
 test "puzzle example":
   let input = b"[9] [*9] [/2] [1->9] [oct] [bksp]"
   use test.eq "answer" 35332647u64 (solve &input[..])
+
+@[test.suite]
+test "edge cases":
+  use test.eq "empty" 0u64 (solve b"")
+  use test.eq "single digit" 3702u64 (solve b"[3]")
+  use test.eq "replace downward" 8888u64 (solve b"[1] [1->0] [*10]")

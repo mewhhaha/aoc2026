@@ -1,112 +1,243 @@
-import * as bytes from "std/bytes"
+// Zero-allocation Day 5 button parser and word-level bitset math helpers.
+// Button kinds:
+//   0 = EOF, 1 = Digit, 2 = Multiply, 3 = Divide, 4 = Replace, 5 = Octal, 6 = Backspace
 
-pub type Button is data =
-  | $Digit U64
-  | $Multiply U64
-  | $Divide U64
-  | $Replace (U64, U64)
-  | $Octal
-  | $Backspace
+@[inline]
+pub func parse_next_button (input: &[U8]) -> (start: U32): (U32, U32, U64, U64) =>
+  let n = input.length
+  let p = start
+  while p < n and input[p] <= 32u8:
+    p := self + 1
+  if p >= n: return (n, 0, 0u64, 0u64)
+  if input[p] != '[': return @panic "Invalid button label"
+  p := self + 1
+  if p >= n: return @panic "Invalid button label"
+  let c = input[p]
+  if c == '*':
+    p := self + 1
+    let v = 0u64
+    while p < n and input[p] != ']':
+      v := self * 10u64 + (input[p] - '0').to_u64
+      p := self + 1
+    return (p + 1, 2, v, 0u64)
+  if c == '/':
+    p := self + 1
+    let v = 0u64
+    while p < n and input[p] != ']':
+      v := self * 10u64 + (input[p] - '0').to_u64
+      p := self + 1
+    return (p + 1, 3, v, 0u64)
+  if c == 'o':
+    while p < n and input[p] != ']':
+      p := self + 1
+    return (p + 1, 5, 0u64, 0u64)
+  if c == 'b':
+    while p < n and input[p] != ']':
+      p := self + 1
+    return (p + 1, 6, 0u64, 0u64)
+  let a = 0u64
+  while p < n and input[p] != ']' and input[p] != '-':
+    a := self * 10u64 + (input[p] - '0').to_u64
+    p := self + 1
+  if p < n and input[p] == '-':
+    p := self + 2
+    let b = 0u64
+    while p < n and input[p] != ']':
+      b := self * 10u64 + (input[p] - '0').to_u64
+      p := self + 1
+    return (p + 1, 4, a, b)
+  return (p + 1, 1, a, 0u64)
 
-func parse_number (text: &[U8]): U64 =>
-  if text.length == 0:
-    return @panic "Invalid number on a button"
-  let value = 0u64
-  let max_div10 = 1844674407370955161u64
-  for byte in text:
-    let digit = byte.to_u64 - 48
-    if digit > 9 or value > max_div10 or (value == max_div10 and digit > 5):
-      return @panic "Invalid number on a button"
-    value := self * 10 + digit
-  return value
+@[inline]
+pub func b2u (b: Bool): U32 => if b then 1u32 else 0u32
 
-func parse_button (label: &[U8]): Button =>
-  if label.length < 3:
-    return @panic "Invalid button label"
-  let end = label.length - 1
-  if label.at 0 != '[' or label.at end != ']':
-    return @panic "Invalid button label"
-  return case label.at 1 of
-    '*' => $Multiply (parse_number &label[2..end])
-    '/' => $Divide (parse_number &label[2..end])
-    'o' =>
-      if end == 4 and label.at 2 == 'c' and label.at 3 == 't':
-        return $Octal
-      return @panic "Invalid button label"
-    'b' =>
-      if end == 5 and label.at 2 == 'k' and label.at 3 == 's' and label.at 4 == 'p':
-        return $Backspace
-      return @panic "Invalid button label"
-    _ =>
-      if let $Just arrow = bytes.index_of_byte_view '-' 1 end label:
-        if arrow > 1 and arrow < label.length:
-          let target = arrow + 2
-          if target < end and label.at (arrow + 1) == '>':
-            return $Replace (parse_number &label[1..arrow], parse_number &label[target..end])
-        return @panic "Invalid button label"
-      return $Digit (parse_number &label[1..end])
+@[inline]
+pub func b2u64 (b: Bool): U64 => if b then 1u64 else 0u64
 
-func to_octal (n: U64): U64 =>
-  // All four-digit displays fit in five octal digits.
-  if n < 32768:
-    return (n & 7) + ((n >> 3) & 7) * 10 + ((n >> 6) & 7) * 100 + ((n >> 9) & 7) * 1000 + (n >> 12) * 10000
-  let remaining = n
+@[inline]
+pub func to_octal_u64 (n: U64): U64 =>
+  if n < 32768u64:
+    return (n & 7u64) + ((n >> 3u64) & 7u64) * 10u64 + ((n >> 6u64) & 7u64) * 100u64 + ((n >> 9u64) & 7u64) * 1000u64 + (n >> 12u64) * 10000u64
+  let rem = n
   let digits = 0u64
   let place = 1u64
-  for ever:
-    if remaining == 0:
-      break
-    digits := self + (remaining % 8) * place
-    remaining := self / 8
-    place := self * 10
+  while rem != 0u64:
+    digits := self + (rem & 7u64) * place
+    rem := self >> 3u64
+    place := self * 10u64
   return digits
 
-func replace_digits (from, to) -> (n: U64): U64 =>
-  if n < 10000:
-    let tens = n / 10
-    let hundreds = n / 100
-    let thousands = n / 1000
-    // Higher places only participate when the display has that digit.
-    let ones_place = if n % 10 == from then 1u64 else 0u64
-    let tens_place = if tens != 0 and tens % 10 == from then 10u64 else 0u64
-    let hundreds_place = if hundreds != 0 and hundreds % 10 == from then 100u64 else 0u64
-    let thousands_place = if thousands != 0 and thousands == from then 1000u64 else 0u64
-    return n + (to - from) * (ones_place + tens_place + hundreds_place + thousands_place)
-  let remaining = n
-  let result = 0u64
+@[inline]
+pub func replace_digits_u64 (from: U64) -> (to: U64) -> (n: U64): U64 =>
+  if n < 10000u64:
+    let x = n.to_u32
+    let f = from.to_u32
+    let t = (x * 52429) >> 19
+    let d0 = x - t * 10
+    let p = if d0 == f then 1u64 else 0u64
+    if t != 0:
+      let h = (t * 52429) >> 19
+      let d1 = t - h * 10
+      if d1 == f: p := self + 10u64
+      if h != 0:
+        let k = (h * 52429) >> 19
+        let d2 = h - k * 10
+        if d2 == f: p := self + 100u64
+        if k != 0 and k == f: p := self + 1000u64
+    return n + (to - from) * p
+  let rem = n
+  let res = 0u64
   let place = 1u64
-  for ever:
-    let digit = remaining % 10
-    result := self + (if digit == from then to else digit) * place
-    remaining := self / 10
-    if remaining == 0:
-      break
-    place := self * 10
-  return result
+  while rem != 0u64:
+    let d = rem % 10u64
+    res := self + (if d == from then to else d) * place
+    rem := self / 10u64
+    place := self * 10u64
+  return res
 
 @[inline]
-pub func press (button: Button) -> (value: U64): U64 =>
-  return with_press button value (func value -> apply => apply value)
+pub func apply_button_u64 (kind: U32) -> (a: U64) -> (b: U64) -> (v: U64): U64 =>
+  if kind == 1: return v * 10u64 + a
+  if kind == 2: return v * a
+  if kind == 3: return v / a
+  if kind == 4: return replace_digits_u64 a b v
+  if kind == 5: return to_octal_u64 v
+  return v / 10u64
 
 @[inline]
-pub func with_press (button: Button) -> (state: own a) -> (visit: own a -> (U64 -> U64) -> a): a =>
-  return case button of
-    $Digit n => visit state (func value => value * 10 + n)
-    $Multiply n => visit state (func value => value * n)
-    $Divide n => visit state (func value => value / n)
-    $Replace ab => visit state (replace_digits ab)
-    $Octal => visit state to_octal
-    $Backspace => visit state (func value => value / 10)
+pub func hash_u64 (x: U64): U32 =>
+  return ((x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64 >> 53u64).to_u32
 
-pub func parse_buttons (input: &[U8]): #[Button] =>
-  let buttons: #[Button] = Array.with_capacity 8
-  let start = 0u32
-  for i in 0..(input.length + 1):
-    if i < input.length:
-      let byte = input.at i
-      if byte != ' ' and byte != '\t' and byte != '\n' and byte != '\r':
-        continue
-    if start < i and i <= input.length:
-      buttons := self.push (parse_button &input[start..i])
-    start := i + 1
-  return buttons
+// Compact pairs of bits (2k, 2k+1) -> bit k for word-level [/2] (64 states -> 32 bits in 10 ops).
+@[inline]
+pub func morton_div2 (v: U64): U64 =>
+  let p = (v | (v >> 1u64)) & 0x5555_5555_5555_5555u64
+  p := (self | (self >> 1u64)) & 0x3333_3333_3333_3333u64
+  p := (self | (self >> 2u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+  p := (self | (self >> 4u64)) & 0x00ff_00ff_00ff_00ffu64
+  p := (self | (self >> 8u64)) & 0x0000_ffff_0000_ffffu64
+  return (p | (p >> 16u64)) & 0x0000_0000_ffff_ffffu64
+
+// Spread 32 bits -> 64 bits at even positions for word-level [*2].
+@[inline]
+pub func spread2 (v: U64): U64 =>
+  let x = v & 0x0000_0000_ffff_ffffu64
+  x := (self | (self << 16u64)) & 0x0000_ffff_0000_ffffu64
+  x := (self | (self << 8u64)) & 0x00ff_00ff_00ff_00ffu64
+  x := (self | (self << 4u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+  x := (self | (self << 2u64)) & 0x3333_3333_3333_3333u64
+  return (x | (x << 1u64)) & 0x5555_5555_5555_5555u64
+
+// Spread 8 bits -> 64 bits spaced by 8 (bit k -> bit 8*k) for word-level [*8].
+@[inline]
+pub func spread8 (b: U64): U64 =>
+  return (((b & 0x7fu64) * 0x0002_0408_1020_4081u64) & 0x0101_0101_0101_0101u64) | ((b & 0x80u64) << 49u64)
+
+// Zero-loop word-level [oct] for a 64-bit word at index w (0..63, covering x < 4096).
+@[inline]
+pub func word_oct (w: U32) -> (v: U64): (U32, U64, U64) =>
+  let base = (w >> 3) * 1000 + (w & 7) * 100
+  let lo = (v & 0xffu64) | ((v & 0xff00u64) << 2u64) | ((v & 0xff_0000u64) << 4u64) | ((v & 0xff00_0000u64) << 6u64) | ((v & 0xff_0000_0000u64) << 8u64) | ((v & 0xff00_0000_0000u64) << 10u64)
+  let hi = ((v >> 48u64) & 0xffu64) | (((v >> 56u64) & 0xffu64) << 10u64)
+  return (base, lo, hi)
+
+// 8-window branchless word-level [bksp] (x -> x / 10).
+@[inline]
+pub func word_bksp (w: U32) -> (v: U64): (U32, U64) =>
+  let base = w << 6
+  let t0 = (base * 52429) >> 19
+  let off = base - t0 * 10
+  let w0 = (10 - off).to_u64
+  let m = b2u64 ((v & ((1u64 << w0) - 1u64)) != 0u64)
+  let s1 = v >> w0
+  m := self | (b2u64 ((s1 & 0x3ffu64) != 0u64) << 1u64)
+  let s2 = s1 >> 10u64
+  m := self | (b2u64 ((s2 & 0x3ffu64) != 0u64) << 2u64)
+  let s3 = s2 >> 10u64
+  m := self | (b2u64 ((s3 & 0x3ffu64) != 0u64) << 3u64)
+  let s4 = s3 >> 10u64
+  m := self | (b2u64 ((s4 & 0x3ffu64) != 0u64) << 4u64)
+  let s5 = s4 >> 10u64
+  m := self | (b2u64 ((s5 & 0x3ffu64) != 0u64) << 5u64)
+  let s6 = s5 >> 10u64
+  m := self | (b2u64 ((s6 & 0x3ffu64) != 0u64) << 6u64)
+  let s7 = s6 >> 10u64
+  m := self | (b2u64 (s7 != 0u64) << 7u64)
+  return (t0, m)
+
+@[inline]
+pub func replace_one_bl (x: U32) -> (f0: U32) -> (df0: I32): U32 =>
+  let t = (x * 52429) >> 19
+  let d0 = x - t * 10
+  let h = (t * 52429) >> 19
+  let d1 = t - h * 10
+  let k = (h * 52429) >> 19
+  let d2 = h - k * 10
+  let m1 = b2u (t != 0)
+  let m2 = b2u (h != 0)
+  let m3 = b2u (k != 0)
+  let p0 = b2u (d0 == f0) + (b2u (d1 == f0) & m1) * 10 + (b2u (d2 == f0) & m2) * 100 + (b2u (k == f0) & m3) * 1000
+  let y = (x.to_i32 + df0 * p0.to_i32).to_u32
+  return if y < 10000 then y else 16320u32
+
+@[inline]
+pub func step_misc (kind: U32) -> (a: U32) -> (aux: U32) -> (x: U32): U32 =>
+  if kind == 2: return if x <= aux then x * a else 16320u32
+  if kind == 1: return if x <= aux then x * 10 + a else 16320u32
+  if kind == 3: return if a <= 50 then ((x * aux) >> 19) else x / a
+  return replace_one_bl x a aux.to_i32
+
+// 4-step word-level bitset Replace helpers: f3(f2(f1(f0(S)))) is exact for all 0 <= a, b <= 9.
+@[inline]
+pub func f0_init (a: U32) -> (b: U32): (U32, U32, U64, U64) =>
+  if b > a:
+    let d = (b - a).to_u64
+    return (1u32, a, d, 64u64 - d)
+  let d = (a - b).to_u64
+  let r0 = a + 6
+  let r = if r0 >= 10 then r0 - 10 else r0
+  return (0u32, r, d, 64u64 - d)
+
+@[inline]
+pub func f0_next_r (r: U32) -> (dir: U32): U32 =>
+  if dir == 1:
+    let nr = r + 6
+    return if nr >= 10 then nr - 10 else nr
+  return if r >= 6 then r - 6 else r + 4
+
+@[inline]
+pub func f0_step (cv: U64) -> (rem_r: U32) -> (dir: U32) -> (sh: U64) -> (rsh: U64) -> (carry: U64): (U64, U64, U32) =>
+  let sel = cv & (0x1004_0100_4010_0401u64 << rem_r.to_u64)
+  let shifted = if dir == 1 then (sel << sh) else (sel >> sh)
+  let out = (cv ^ sel) | shifted | carry
+  let ncarry = if dir == 1 then (sel >> rsh) else (sel << rsh)
+  return (out, ncarry, f0_next_r rem_r dir)
+
+@[inline]
+pub func f123_chunk (idx: U32) -> (a: U32) -> (b: U32): (U32, U32, U64) =>
+  if idx < 100:
+    if idx == 0 and a == 0: return (0u32, 0u32, 0u64)
+    let base = idx * 100
+    return (base + a * 10, base + b * 10, 0x3ffu64)
+  if idx < 120:
+    let k = idx - 100
+    let t = k >> 1
+    if t == 0 and a == 0: return (0u32, 0u32, 0u64)
+    let half = k & 1
+    let off = half << 6
+    let mask = if half == 0 then 0xffff_ffff_ffff_ffffu64 else 0x0000_000f_ffff_ffffu64
+    let base = t * 1000 + off
+    return (base + a * 100, base + b * 100, mask)
+  if a == 0: return (0u32, 0u32, 0u64)
+  let k = idx - 120
+  let off = k << 6
+  let mask = if k < 15 then 0xffff_ffff_ffff_ffffu64 else 0x0000_00ff_ffff_ffffu64
+  return (a * 1000 + off, b * 1000 + off, mask)
+
+@[inline]
+pub func f123_bits (lo: U64) -> (hi: U64) -> (ss: U64) -> (mask: U64): U64 =>
+  return ((lo >> ss) | ((hi << 1u64) << (63u64 - ss))) & mask
+
+@[inline]
+pub func split_shift (v: U64) -> (s: U64): (U64, U64) =>
+  return (v << s, (v >> 1u64) >> (63u64 - s))

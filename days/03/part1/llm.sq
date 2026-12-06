@@ -1,81 +1,134 @@
-import * as bytes from "std/bytes"
 import * as test from "std/test"
+import * as h from "../llm_grid.sq"
+
+@[cold]
+func solve_general (input: &[U8]) -> (width: U32) -> (height: U32) -> (stride: U32): U64 =>
+  let n = input.length
+  let total = 0u64
+  for y in 0..(height - 1):
+    let row = y * stride
+    let max_side = height - y
+    for x in 0..(width - 1):
+      let ix = row + x
+      if ix >= n or input[ix] != '#': continue
+      let lim = min width (x + max_side)
+      for right in (x + 1)..lim:
+        let ir = row + right
+        if ir < n and input[ir] == '#':
+          let bot = row + (right - x) * stride
+          let i1 = bot + x
+          let i2 = bot + right
+          if i1 < n and i2 < n and (input[i1] & input[i2]) == '#':
+            total := self + 1
+  return total
 
 io solve (input: &[U8]): U64 =>
-  let grid = bytes.ByteGrid.from_lines input
-  if grid.height < 2 or grid.width < 2:
-    return 0
+  let gbits: #[1024; U64] = Array.create 1024 0u64
+  let pts: #[4096; U8] = Array.create 4096 0u8
+  let roff: #[256; U16] = Array.create 256 0u16
+  let n = input.length
+  if n < 3: return 0
+  let nl = h.find_nl input
+  let width = nl
+  let stride = if nl < n then nl + 1 else nl
+  if width < 2 or stride == 0: return 0
+  let height = (n + stride - 1) / stride
+  if height < 2: return 0
+  if width < 64 or width > 255 or height > 255 or (height - 1) * stride + width > n:
+    return solve_general input width height stride
+
+  let w64 = width >> 6
+  let rem64 = width & 63
+  let total_w = w64 + (if rem64 != 0 then 1 else 0)
+  let pcnt = 0u32
+  for y in 0..height:
+    roff[y] := pcnt.to_u16
+    let row_base = y * stride
+    let rbase = y << 2
+    for w in 0..total_w:
+      let base = w << 6
+      let bits = if w < w64 then h.hash_mask64 (row_base + base) input else h.hash_tail64 row_base width rem64 input
+      gbits[rbase + w] := bits
+      let rem = bits
+      while rem != 0u64:
+        let bit = rem.trailing_zeros.to_u32
+        rem := self & (self - 1u64)
+        if pcnt >= 4096:
+          return solve_general input width height stride
+        pts[pcnt] := (base + bit).to_u8
+        pcnt := self + 1
+  roff[height] := pcnt.to_u16
+
   let total = 0u64
-  let row_trees: #[U32] = Array.with_capacity (min 256 grid.width)
-  for y in 0..(grid.height - 1):
-    let row = bytes.ByteGrid.row grid y
-    row_trees := bytes.fold_matches_view '#' row (self.truncate 0) (func acc -> x => acc.push x)
-    let count = row_trees.length
-    if count < 2:
-      continue
-    let max_side = grid.height - y
-    for a in 0..(count - 1):
-      let x = row_trees[a]
-      for b in (a + 1)..count:
-        let right = row_trees[b]
-        let side = right - x
-        if side >= max_side:
-          break
-        if bytes.ByteGrid.at grid (y + side) x == '#' and bytes.ByteGrid.at grid (y + side) right == '#':
-          total := self + 1
+  for y in 0..(height - 1):
+    let s = roff[y].to_u32
+    let e = roff[y + 1].to_u32
+    if e < 2 or e - s < 2 or e > 4096: continue
+    for a in s..(e - 1):
+      let x = pts[a].to_u32
+      let xw = x >> 6
+      let xs = (x & 63).to_u64
+      for b in (a + 1)..e:
+        let right = pts[b].to_u32
+        let by = y + (right - x)
+        if by >= height: break
+        let yb = by << 2
+        let w1 = gbits[yb + xw] >> xs
+        let w2 = gbits[yb + (right >> 6)] >> (right & 63).to_u64
+        total := self + (w1 & w2 & 1u64)
   return total
 
 @[test.suite]
 test "square at the map corners":
   let input = b"#...#\n.....\n.....\n.....\n#...#"
-  use test.eq "squares" 1u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 1u64 (solve input)
 
 @[test.suite]
 test "offset square":
   let input = b".#..#\n.....\n.....\n.#..#\n....."
-  use test.eq "squares" 1u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 1u64 (solve input)
 
 @[test.suite]
 test "two by two block":
   let input = b".....\n.....\n.##..\n.##..\n....."
-  use test.eq "squares" 1u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 1u64 (solve input)
 
 @[test.suite]
 test "one square among extra trees":
   let input = b"#.###\n.##.#\n##.##\n.#.#.\n.##.#"
-  use test.eq "squares" 1u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 1u64 (solve input)
 
 @[test.suite]
 test "nested squares":
   let input = b"#..#\n.##.\n.##.\n#..#"
-  use test.eq "squares" 2u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 2u64 (solve input)
 
 @[test.suite]
 test "squares sharing a corner":
   let input = b"#...#\n.....\n..#.#\n.....\n#.#.#"
-  use test.eq "squares" 2u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 2u64 (solve input)
 
 @[test.suite]
 test "overlapping squares":
   let input = b"#...#..\n.......\n..#...#\n.......\n#...#..\n.......\n..#...#"
-  use test.eq "squares" 2u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 2u64 (solve input)
 
 @[test.suite]
 test "two blocks among extra trees":
   let input = b".##..\n.##.#\n.....\n#.##.\n..##."
-  use test.eq "squares" 2u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 2u64 (solve input)
 
 @[test.suite]
 test "four small squares and one large square":
   let input = b"#.#.#\n.....\n#.#.#\n.....\n#.#.#"
-  use test.eq "squares" 5u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 5u64 (solve input)
 
 @[test.suite]
 test "fully planted map":
   let input = b"#####\n#####\n#####\n#####\n#####"
-  use test.eq "squares" 30u64 (solve (&input[0..input.length]))
+  use test.eq "squares" 30u64 (solve input)
 
 @[test.suite]
 test "square crosses a word boundary":
   let input = b"...............................................................##\n...............................................................##"
-  use test.eq "square count" 1u64 (solve (&input[0..input.length]))
+  use test.eq "square count" 1u64 (solve input)

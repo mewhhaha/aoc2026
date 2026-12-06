@@ -1,0 +1,101 @@
+import * as simd from "std/simd"
+
+@[inline]
+pub func hash_mask (off: U32) -> (input: &[U8]): U32 =>
+  return simd.u8_bitmask (simd.u8_eq (simd.load_u8x16 off input) (simd.u8_splat '#'))
+
+@[inline]
+pub func hash_mask64 (off: U32) -> (input: &[U8]): U64 =>
+  let m0 = hash_mask off input
+  let m1 = hash_mask (off + 16) input
+  let m2 = hash_mask (off + 32) input
+  let m3 = hash_mask (off + 48) input
+  return m0.to_u64 | (m1.to_u64 << 16u64) | (m2.to_u64 << 32u64) | (m3.to_u64 << 48u64)
+
+@[inline]
+pub func hash_tail64 (row_base: U32) -> (width: U32) -> (rem64: U32) -> (input: &[U8]): U64 =>
+  if rem64 <= 16:
+    return ((hash_mask (row_base + width - 16) input) >> (16 - rem64)).to_u64
+  return (hash_mask64 (row_base + width - 64) input) >> (64 - rem64).to_u64
+
+@[inline]
+pub func find_nl (input: &[U8]): U32 =>
+  let n = input.length
+  let v = simd.u8_splat 10u8
+  let i = 0u32
+  while n - i >= 16:
+    let m = simd.u8_bitmask (simd.u8_eq (simd.load_u8x16 i input) v)
+    if m != 0: return i + m.trailing_zeros
+    i := self + 16
+  for p in i..n:
+    if input[p] == 10u8: return p
+  return n
+
+// SIMD 16-byte-wide reverse shift pass for vertical bit-plane V on static .bss array:
+// carries previous row in XMM register across all rows per 16-byte column block.
+@[inline]
+pub func shift_v (buf: own #[32784; U8]) -> (v_base: U32) -> (vpitch: U32) -> (height: U32) -> (width: U32): #[32784; U8] =>
+  let b = buf
+  let v_blocks = (width + 15) >> 4
+  let top_base = v_base + (height + 7) * vpitch
+  for blk in 0..v_blocks:
+    let o = blk << 4
+    let sv = simd.load_u8x16 ((top_base + o) & 32767) b
+    let dst = top_base + o
+    for _ in (1..(height + 7)).rev:
+      dst := self - vpitch
+      let di = dst & 32767
+      sv := simd.u8_or (simd.u8_add self self) (simd.load_u8x16 di b)
+      b := simd.store_u8x16 di sv self
+  return b
+
+// SIMD 16-byte-wide reverse shift pass for compact antidiagonal bit-plane D on static .bss array.
+@[inline]
+pub func shift_d (buf: own #[32784; U8]) -> (diag_off: &[U16]) -> (width: U32) -> (height: U32): #[32784; U8] =>
+  let b = buf
+  let diag_total = width + height + 13
+  for kk in (2..(diag_total - 2)).rev:
+    let f1 = if kk < width + 14 then 2u32 else kk - width - 5
+    let f2 = if kk + 2 < width + 14 then 2u32 else kk + 2 - width - 5
+    let y_start = max f1 (f2 - 1)
+    let l1 = min (height + 7) (kk + 1)
+    let l2 = min (height + 7) (kk + 3)
+    let y_end = min l1 (l2 - 1)
+    let kk2 = kk + 2
+    if y_end >= y_start and kk < diag_off.length and kk2 < diag_off.length:
+      let len = y_end - y_start + 1
+      let dst = diag_off[kk].to_u32 + y_start
+      let src = diag_off[kk2].to_u32 + y_start + 1
+      let db = (len + 15) >> 4
+      for blk in 0..db:
+        let o = blk << 4
+        let sv = simd.load_u8x16 ((src + o) & 32767) b
+        let di = (dst + o) & 32767
+        let dv = simd.load_u8x16 di b
+        b := simd.store_u8x16 di (simd.u8_or (simd.u8_add sv sv) dv) self
+  return b
+
+@[cold]
+pub func solve_general (input: &[U8]) -> (width: U32) -> (height: U32) -> (stride: U32): U64 =>
+  let n = input.length
+  let total = 0u64
+  for y1 in 0..(height - 1):
+    let r1 = y1 * stride
+    let max_s = height - 1 - y1
+    for x1 in 0..(width - 1):
+      let i1 = r1 + x1
+      if i1 >= n or input[i1] != '#': continue
+      let max_dy = min x1 (max_s - 1)
+      for dy in 0..(max_dy + 1):
+        let y2 = y1 + dy
+        let r2 = y2 * stride
+        let xc = x1 - dy
+        let max_dx = min (width - 1 - x1) (height - 1 - y2)
+        for dx in 1..(max_dx + 1):
+          let i2 = r2 + x1 + dx
+          if i2 < n and input[i2] == '#':
+            let i3 = (y1 + dx) * stride + xc
+            let i4 = (y2 + dx) * stride + xc + dx
+            if i3 < n and i4 < n and (input[i3] & input[i4]) == '#':
+              total := self + 1
+  return total

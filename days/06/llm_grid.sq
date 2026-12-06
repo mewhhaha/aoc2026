@@ -1,0 +1,281 @@
+import * as array from "std/array"
+import * as bytes from "std/bytes"
+import * as map from "std/map"
+
+// Fast zero-allocation packed-U64 neighbor helpers + general fallback for arbitrary U64 IDs / huge grids.
+
+@[inline]
+pub func add_neighbor_dedup (pack: U64) -> (v: U32): U64 =>
+  let v15 = (v | 0x8000).to_u64
+  if pack == 0u64: return v15
+  let diff = pack ^ (v15 * 0x0001_0001_0001_0001u64)
+  if ((diff - 0x0001_0001_0001_0001u64) & diff.bit_not & 0x8000_8000_8000_8000u64) != 0u64:
+    return pack
+  let sh = ((79 - pack.leading_zeros.to_u32) & 48).to_u64
+  return pack | (v15 << sh)
+
+@[inline]
+pub func add_neighbor_new (pack: U64) -> (v: U32): U64 =>
+  let v15 = (v | 0x8000).to_u64
+  let sh = ((79 - pack.leading_zeros.to_u32) & 48).to_u64
+  return pack | (v15 << sh)
+
+@[inline]
+pub func xor_neighbors (pack: U64): U32 =>
+  let x = pack ^ (pack >> 32u64)
+  return ((x ^ (x >> 16u64)) & 0x7fffu64).to_u32
+
+@[inline]
+pub func is_corner (pack: U64): Bool =>
+  return (pack >> 16u64) != 0u64 and (pack >> 32u64) == 0u64
+
+@[inline]
+pub func is_border (pack: U64): Bool =>
+  return (pack >> 48u64) == 0u64
+
+@[inline]
+pub func swar_parse_1to4 (raw: U32) -> (len: U32): U32 =>
+  let w = raw << ((4 - len) << 3)
+  let a = (w & 0x00ff_00ffu32) * 10 + ((w >> 8) & 0x00ff_00ffu32)
+  return (a & 0xffffu32) * 100 + (a >> 16)
+
+@[inline]
+func push_i64 (out: own #[U8]) -> (val: I64): #[U8] =>
+  let res = out
+  let u = if val < 0i64 then (0i64 - val).to_u64 else val.to_u64
+  if val < 0i64: res := self.push 45u8
+  if u == 0u64: return res.push 48u8
+  let rev: #[U8] = Array.with_capacity 20
+  let rem = u
+  while rem != 0u64:
+    rev := self.push (48u8 + (rem % 10u64).to_u8)
+    rem := self / 10u64
+  let i = rev.length
+  while i > 0:
+    i := self - 1
+    res := self.push (rev.at i)
+  return res
+
+pub func format_coords (x: I64) -> (y: I64) -> (with_nl: Bool): #[U8] =>
+  let out: #[U8] = Array.with_capacity 24
+  out := push_i64 self x
+  out := self.push 44u8
+  out := push_i64 self y
+  if with_nl: out := self.push 10u8
+  return out
+
+// --- Cold general fallback for arbitrary U64 IDs or grids with max_id >= 4096 ---
+
+type Lights = (map.U64Map, #[U64])
+
+type GeneralGrid is data = $GeneralGrid {
+  indices: map.U64Map,
+  ids: #[U64],
+  degrees: #[U32],
+  neighbors: #[U32]
+}
+
+@[cold]
+func index_light (label: &[U8]) -> (lights: own Lights): (Lights, U32) =>
+  let (indices, ids) = lights
+  let $Just id = bytes.parse_u64_view label else:
+    return @panic "Expected a light ID"
+  if let $Just index = map.u64_get id indices:
+    return ((indices, ids), index.to_u32)
+  let index = ids.length
+  return ((map.u64_insert id index.to_u64 indices, ids.push id), index)
+
+@[cold]
+func parse_general (input: &[U8]): GeneralGrid =>
+  let lights: Lights = (map.u64_with_capacity 64, #[])
+  let wires: #[(U32, U32)] = #[]
+  for line in bytes.lines input:
+    if line.length == 0: continue
+    let $Just (source, targets) = bytes.split_once_byte_view '-' line else:
+      return @panic "Expected a wire description"
+    let (updated, from) = index_light source lights
+    lights := updated
+    if targets.length == 0: continue
+    for target in bytes.split_byte_view ',' targets:
+      let (updated, to) = index_light target lights
+      lights := updated
+      wires := self.push (from, to)
+  let (indices, ids) = lights
+  let n = ids.length
+  let degrees = array.fill n 0u32
+  let neighbors = array.fill (4 * n) 0u32
+  for (from, to) in wires:
+    for pass in 0..2:
+      let u = if pass == 0 then from else to
+      let v = if pass == 0 then to else from
+      if u < degrees.length:
+        let start = 4 * u
+        let d = degrees[u]
+        let dup = false
+        for k in 0..d:
+          let idx = start + k
+          if idx < neighbors.length and neighbors[idx] == v:
+            dup := true
+            break
+        let slot = start + d
+        if not dup and d < 4 and slot < neighbors.length:
+          neighbors[slot] := v
+          degrees[u] := d + 1
+  return $GeneralGrid { indices, ids, degrees, neighbors }
+
+@[cold]
+func xor_general (u: U32) -> (g: GeneralGrid): U32 =>
+  let base = 4 * u
+  let d = g.degrees.at u
+  let acc = 0u32
+  for k in 0..d:
+    acc := self ^ g.neighbors.at (base + k)
+  return acc
+
+@[cold]
+func walk_row0_general (g: GeneralGrid): #[U32] =>
+  let c0 = 0u32
+  for u in 0..g.ids.length:
+    if g.degrees.at u == 2:
+      c0 := u
+      break
+  let row: #[U32] = #[c0, g.neighbors.at (4 * c0)]
+  let pnode = c0
+  let cnode = row.at 1
+  while g.degrees.at cnode != 2:
+    let base = 4 * cnode
+    let d = g.degrees.at cnode
+    let next_n = cnode
+    for k in 0..d:
+      let cand = g.neighbors.at (base + k)
+      if cand != pnode and g.degrees.at cand <= 3:
+        next_n := cand
+        break
+    row := self.push next_n
+    pnode := cnode
+    cnode := next_n
+  return row
+
+@[cold]
+pub func solve_part1_general (input: &[U8]): U64 =>
+  let g = parse_general input
+  if g.ids.length == 0: return 0u64
+  if g.ids.length == 1: return g.ids.at 0
+  let cur = walk_row0_general g
+  let w = cur.length - 1
+  let prev = array.fill (w + 1) 0u32
+  let nxt = array.fill (w + 1) 0u32
+  let half = w >> 1
+  for y in 1..(half + 1):
+    let x_end = w - y + 1
+    for x in y..x_end:
+      if x < nxt.length:
+        let node = cur.at x
+        nxt[x] := xor_general node g ^ prev.at x ^ cur.at (x - 1) ^ cur.at (x + 1)
+    for x in y..x_end:
+      if x < prev.length and x < cur.length and x < nxt.length:
+        prev[x] := cur[x]
+        cur[x] := nxt[x]
+  return g.ids.at (cur.at half)
+
+@[cold]
+pub func solve_part2_general (input: &[U8]) -> (ax1: I64) -> (ay1: I64) -> (ax2: I64) -> (ay2: I64) -> (ax3: I64) -> (ay3: I64) -> (target: U64) -> (with_nl: Bool): #[U8] =>
+  let g = parse_general input
+  let $Just i1 = map.u64_get 1u64 g.indices else: return @panic "Missing anchor 1"
+  let $Just i2 = map.u64_get 2u64 g.indices else: return @panic "Missing anchor 2"
+  let $Just i3 = map.u64_get 3u64 g.indices else: return @panic "Missing anchor 3"
+  let $Just ig = map.u64_get target g.indices else: return @panic "Missing target"
+  let u1 = i1.to_u32
+  let u2 = i2.to_u32
+  let u3 = i3.to_u32
+  let ug = ig.to_u32
+
+  let cur = walk_row0_general g
+  let w = cur.length - 1
+  let prev = array.fill (w + 1) 0u32
+  let nxt = array.fill (w + 1) 0u32
+  let mask = 0u32
+  let px1 = 0i64
+  let py1 = 0i64
+  let px2 = 0i64
+  let py2 = 0i64
+  let px3 = 0i64
+  let py3 = 0i64
+  let pxg = 0i64
+  let pyg = 0i64
+
+  for x in 0..(w + 1):
+    let u = cur.at x
+    if u == u1:
+      px1 := x.to_i64
+      py1 := 0i64
+      mask := self | 1
+    if u == u2:
+      px2 := x.to_i64
+      py2 := 0i64
+      mask := self | 2
+    if u == u3:
+      px3 := x.to_i64
+      py3 := 0i64
+      mask := self | 4
+    if u == ug:
+      pxg := x.to_i64
+      pyg := 0i64
+      mask := self | 8
+
+  for y in 1..(w + 1):
+    if mask == 15: break
+    if 0 < nxt.length:
+      nxt[0] := xor_general (cur.at 0) g ^ prev.at 0 ^ cur.at 1
+    for x in 1..w:
+      if x < nxt.length:
+        nxt[x] := xor_general (cur.at x) g ^ prev.at x ^ cur.at (x - 1) ^ cur.at (x + 1)
+    if w >= 1 and w < nxt.length:
+      nxt[w] := xor_general (cur.at w) g ^ prev.at w ^ cur.at (w - 1)
+    for x in 0..(w + 1):
+      if x < prev.length and x < cur.length and x < nxt.length:
+        let u = nxt[x]
+        prev[x] := cur[x]
+        cur[x] := u
+        if u == u1:
+          px1 := x.to_i64
+          py1 := y.to_i64
+          mask := self | 1
+        if u == u2:
+          px2 := x.to_i64
+          py2 := y.to_i64
+          mask := self | 2
+        if u == u3:
+          px3 := x.to_i64
+          py3 := y.to_i64
+          mask := self | 4
+        if u == ug:
+          pxg := x.to_i64
+          pyg := y.to_i64
+          mask := self | 8
+
+  let rdx2 = px2 - px1
+  let rdy2 = py2 - py1
+  let rdx3 = px3 - px1
+  let rdy3 = py3 - py1
+  let rdxg = pxg - px1
+  let rdyg = pyg - py1
+  let tdx2 = ax2 - ax1
+  let tdy2 = ay2 - ay1
+  let tdx3 = ax3 - ax1
+  let tdy3 = ay3 - ay1
+  for swap in 0..2:
+    let a2 = if swap == 0 then rdx2 else rdy2
+    let b2 = if swap == 0 then rdy2 else rdx2
+    let a3 = if swap == 0 then rdx3 else rdy3
+    let b3 = if swap == 0 then rdy3 else rdx3
+    let ag = if swap == 0 then rdxg else rdyg
+    let bg = if swap == 0 then rdyg else rdxg
+    for sxi in 0..2:
+      let sx = if sxi == 0 then 1i64 else -1i64
+      if sx * a2 != tdx2 or sx * a3 != tdx3: continue
+      for syi in 0..2:
+        let sy = if syi == 0 then 1i64 else -1i64
+        if sy * b2 == tdy2 and sy * b3 == tdy3:
+          return format_coords (ax1 + sx * ag) (ay1 + sy * bg) with_nl
+  return @panic "The anchors do not match any grid orientation"

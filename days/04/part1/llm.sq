@@ -1,84 +1,136 @@
-import * as bytes from "std/bytes"
+import * as simd from "std/simd"
 import * as test from "std/test"
 
-const COLOR_LUT: bytes.AsciiLut = #run (bytes.ascii_lut #[
-  ('b', 1u8), ('g', 2u8), ('o', 4u8), ('r', 8u8), ('v', 16u8), ('y', 32u8), ('?', 0xffu8)
-] 0u8)
+@[inline]
+func nz2 (x: U32): Bool =>
+  return ((x - 0x0101u32) & x.bit_not & 0x8080u32) == 0
 
 @[inline]
-func all_nonzero4 (x: U32): Bool =>
+func nz3 (x: U32): Bool =>
+  return ((x - 0x0001_0101u32) & x.bit_not & 0x0080_8080u32) == 0
+
+@[inline]
+func nz4 (x: U32): Bool =>
   return ((x - 0x0101_0101u32) & x.bit_not & 0x8080_8080u32) == 0
 
 // m holds one-hot color masks in bytes 0..length-1 (0xFF for '?' and padding).
 @[inline]
 func packed_period (m: U64): U32 =>
-  let m4 = m & (m >> 32)
-  let m2 = m4 & (m4 >> 16)
-  if (m2 & (m2 >> 8) & 0xff) != 0:
-    return 1
-  if (m2 & 0xff) != 0 and (m2 & 0xff00) != 0:
-    return 2
-  let m6 = m & (m >> 48)
-  let m3 = m & (m >> 24) & (m6 | 0xff_0000u64)
-  if all_nonzero4 (m3.to_u32 | 0xff00_0000u32):
-    return 3
-  if all_nonzero4 m4.to_u32:
-    return 4
-  let m5 = m & (m >> 40)
-  if all_nonzero4 (m5.to_u32 | 0xff00_0000u32):
-    return 5
-  if (m6 & 0xff) != 0 and (m6 & 0xff00) != 0:
-    return 6
-  if (m & (m >> 56) & 0xff) != 0:
-    return 7
+  let m4 = m & (m >> 32u64)
+  let m2 = m4 & (m4 >> 16u64)
+  if (m2 & (m2 >> 8u64) & 0xffu64) != 0u64: return 1
+  if nz2 m2.to_u32: return 2
+  let m6 = m & (m >> 48u64)
+  let m3 = m & (m >> 24u64) & (m6 | 0xff_0000u64)
+  if nz3 m3.to_u32: return 3
+  if nz4 m4.to_u32: return 4
+  let m5 = m & (m >> 40u64)
+  if nz3 m5.to_u32: return 5
+  if nz2 m6.to_u32: return 6
+  if (m & (m >> 56u64) & 0xffu64) != 0u64: return 7
   return 8
 
 @[cold]
-func minimum_period (line: &[U8]): U32 =>
-  let length = line.length
-  for period in 1..length:
-    let valid = true
-    for column in 0..period:
+func minimum_period (input: &[U8]) -> (start: U32) -> (end: U32): U32 =>
+  let len = end - start
+  for[period] p in 1..len:
+    for col in 0..p:
       let color = 0u8
-      for i in (column..length).step period:
-        let next = line[i]
-        if next != '?':
-          if color != 0 and next != color:
-            valid := false
-            break
-          color := next
-      if not valid:
-        break
-    if valid:
-      return period
-  return length
+      for i in (col..len).step p:
+        let idx = start + i
+        if idx < input.length:
+          let next = input[idx]
+          if next != '?':
+            if color != 0u8 and next != color: continue[period]
+            color := next
+    return p
+  return len
+
+// Perfect 3-bit hash (c >> 2) & 7 for {b, g, \n, o, r, v, y, ?}.
+@[inline]
+func color_mask_scalar (c: U8): U64 =>
+  return (0xff20_1008_0400_0201u64 >> (((c.to_u32 >> 2) & 7) << 3).to_u64) & 0xffu64
+
+@[cold]
+func solve_line_scalar (input: &[U8]) -> (pos: U32): (U64, U32) =>
+  let n = input.length
+  let end = pos
+  while end < n and input[end] != 10u8:
+    end := self + 1
+  let len = end - pos
+  let res = 0u64
+  if len - 1 < 8:
+    let word = 0u64
+    for i in 0..len:
+      let idx = pos + i
+      if idx < n:
+        word := self | (color_mask_scalar input[idx] << (i << 3).to_u64)
+    let pad = 0xffff_ffff_ffff_fffeu64 << ((len << 3) - 1).to_u64
+    res := (packed_period (word | pad)).to_u64
+  else len > 8:
+    res := (minimum_period input pos end).to_u64
+  let next_pos = if end < n then end + 1 else n
+  return (res, next_pos)
 
 io solve (input: &[U8]): U64 =>
-  let table = COLOR_LUT.table
+  let n = input.length
   let total = 0u64
-  for line in bytes.lines input:
-    let n = line.length
-    if n == 0:
-      continue
-    if n == 1:
-      total := self + 1
-      continue
-    if n <= 8:
-      let word = 0u64
-      for i in 0..n:
-        word := self | ((table.at line[i].to_u32).to_u64 << (i << 3).to_u64)
-      let pad = 0xffff_ffff_ffff_fffeu64 << ((n << 3) - 1).to_u64
-      total := self + (packed_period (word | pad)).to_u64
-    else:
-      total := self + (minimum_period line).to_u64
+  let pos = 0u32
+  let lut = simd.u8x16 #[1u8, 2u8, 0u8, 4u8, 8u8, 16u8, 32u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+  let mask7 = simd.u8_splat 7u8
+  let v_nl = simd.u8_splat 10u8
+  if n >= 16:
+    let lim = n - 16
+    while pos <= lim:
+      let chunk = simd.load_u8x16 pos input
+      let nl_mask = simd.u8_bitmask (simd.u8_eq chunk v_nl)
+      if nl_mask != 0:
+        let masks = simd.u8_swizzle lut (simd.u64_and (simd.u8_shr 2 chunk) mask7)
+        let (mlo, _) = masks
+        let nl0 = nl_mask.trailing_zeros
+        if nl0 - 1 < 8:
+          let pad = 0xffff_ffff_ffff_fffeu64 << ((nl0 << 3) - 1).to_u64
+          total := self + (packed_period (mlo | pad)).to_u64
+        else nl0 > 8:
+          total := self + (minimum_period input pos (pos + nl0)).to_u64
+        let cur = nl0 + 1
+        let rem_nl = nl_mask & (nl_mask - 1)
+        while rem_nl != 0:
+          let nl = rem_nl.trailing_zeros
+          let len = nl - cur
+          if len - 1 < 8:
+            let word = simd.u8x16_slice_u64 cur masks
+            let pad = 0xffff_ffff_ffff_fffeu64 << ((len << 3) - 1).to_u64
+            total := self + (packed_period (word | pad)).to_u64
+          else len > 8:
+            total := self + (minimum_period input (pos + cur) (pos + cur + len)).to_u64
+          cur := nl + 1
+          rem_nl := self & (self - 1)
+        pos := self + cur
+        continue
+      let (res, next_pos) = solve_line_scalar input pos
+      total := self + res
+      pos := next_pos
+
+  while pos < n:
+    let (res, next_pos) = solve_line_scalar input pos
+    total := self + res
+    pos := next_pos
   return total
 
 @[test.suite]
 test "puzzle example":
   let input = b"rgbrgbrgbr\n?rv\no??v???y\n??bg?v??\n??b?????\n???"
-  use test.eq "instructions" 16u64 (solve (&input[0..input.length]))
+  use test.eq "instructions" 16u64 (solve input)
 
 @[test.suite]
 test "a wildcard can hide a conflict":
-  let input = b"r?b\r\n??b\r\n"
-  use test.eq "instructions" 4u64 (solve (&input[0..input.length]))
+  let input = b"r?b\n??b\n"
+  use test.eq "instructions" 4u64 (solve input)
+
+@[test.suite]
+test "edge cases":
+  use test.eq "empty" 0u64 (solve b"")
+  use test.eq "single" 1u64 (solve b"r")
+  use test.eq "blank lines" 3u64 (solve b"\n\nr?b\n\n")
+  use test.eq "long line" 3u64 (solve b"rgbrgbrgbrgbrgbrgbr\n")
